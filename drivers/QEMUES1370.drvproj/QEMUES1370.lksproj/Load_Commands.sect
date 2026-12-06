@@ -1,0 +1,8 @@
+#
+# Audio drivers connect to the user-level sound API through these
+# (SMAP/ADVERTISE as for Apple's audio drivers).  WIRE keeps the server
+# resident (without it, loading a module faulted the kernel in earlier work).
+#
+SMAP		audio0 audioMessages 0
+ADVERTISE	audio0
+WIRE
