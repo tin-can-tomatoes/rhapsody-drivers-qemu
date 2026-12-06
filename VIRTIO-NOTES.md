@@ -27,9 +27,10 @@ tag:
    is unreachable anyway. [verified]
 2. **Do not use interrupts on a stock kernel.** On g3beige, PCI interrupt
    lines reach this kernel's Heathrow handler in a way it cannot
-   acknowledge, and the result is an interrupt storm. On mac99 they are not
-   delivered at all (details in §5). The `heathrow-levels` kernel patch
-   fixes g3beige; see §5 and KERNEL-PATCHES.md. **Poll** the used rings from a kernel thread or from IOEthernet's
+   acknowledge, and the result is an interrupt storm. On mac99 the kernel
+   has no interrupt id for two of the four PCI interrupt lines (details in
+   §5). The `heathrow-levels` kernel patch fixes g3beige, `mpic-sources`
+   mac99; see §5 and KERNEL-PATCHES.md. **Poll** the used rings from a kernel thread or from IOEthernet's
    timeout. Tell the device not to interrupt
    (`VIRTQ_AVAIL_F_NO_INTERRUPT`), and set INTx Disable in the PCI command
    register. [verified]
@@ -220,7 +221,11 @@ Short answer: poll. [verified]
 - **mac99 (OpenPIC)**: the PCI interrupt is asserted (QEMU trace
   `tulip_irq ... assert`) but never reaches the driver, and the kernel logs
   `{MPIC INT 14}`. The same thing happens to the second ATA channel.
-  [verified]
+  [verified] Cause: QEMU routes PCI INTA-D to OpenPIC sources 27-30 by
+  slot, and the kernel's Sawtooth table has ids only for 27 and 28 (and
+  none for 14, the second ATA channel). With the `mpic-sources` patch the
+  stock DEC driver works interrupt-driven on mac99 (KERNEL-PATCHES.md,
+  "mac99"). [verified, with the patch]
 - So set `VIRTQ_AVAIL_F_NO_INTERRUPT`, disable INTx, and poll:
   - for an `IOEthernet` subclass: re-arm `-setRelativeTimeout:ms` in
     `-timeoutOccurred` (runs in the driver's I/O thread), and also service
@@ -395,5 +400,6 @@ installed, use telnet/ftp to the guest instead (`tools/tn.py` and
    event source and re-attaches only its own. A loadable event source has
    to call `+[IOEventSource registerEventSource:]` again when `-owner`
    becomes nil.
-8. A PCI interrupt storm (g3beige) or lost interrupts (mac99) → poll.
+8. A PCI interrupt storm (g3beige) or lost interrupts (mac99) → poll, or
+   apply `heathrow-levels` / `mpic-sources`.
 9. Rebuilt module not picked up → restart; the first loaded copy stays.

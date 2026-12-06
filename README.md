@@ -6,7 +6,8 @@ runs there with QEMU's emulated devices as they are.
 
 This covers QEMU 8.2 (`qemu-system-ppc` from Ubuntu's package, 8.2.2) with
 the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
-(kernel-190.1). It has two parts:
+(kernel-190.1), and, with kernel patches, QEMU's New World machine
+`-M mac99` (see "Three ways to run it"). It has two parts:
 
 - **Phase 1:** what works with the emulated devices as they are, measured.
 - **Phase 2:** five new loadable DriverKit drivers, built in the guest
@@ -25,10 +26,12 @@ the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
 
 Also here: `VIRTIO-NOTES.md`, an implementer's guide to virtio drivers on
 this OS (virtio-blk next), and `KERNEL-PATCHES.md` with
-`tools/rhap-qemu-kernel.py`: three optional kernel patches for QEMU images
-that make PCI interrupts work on g3beige, give correct guest time without
-`-icount`, and keep QEMU's (correct) clock at boot instead of the disk's
-last-write time (see "Two ways to run it" below).
+`tools/rhap-qemu-kernel.py`: six optional kernel patches for QEMU images.
+Three are for problems found on g3beige: they make PCI interrupts work
+there, give correct guest time without `-icount`, and keep QEMU's (correct)
+clock at boot instead of the disk's last-write time. Three more let the
+kernel boot to the desktop on `-M mac99` (see "Three ways to run it"
+below).
 
 ## Status
 
@@ -38,8 +41,8 @@ last-write time (see "Two ways to run it" below).
 | QEMUVirtioNet 1.0 | `virtio-net-pci` (modern, `disable-legacy=on`) | Works under QEMU 8.2 with user-mode networking: BOOTP, ping, telnet, ftp at 7–9 MB/s. Tap/bridged networking and the transitional device ID untested. |
 | QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
 | QEMUES1370 1.0 | `ES1370` (PCI, I/O BAR) | Works under QEMU 8.2 with the `wav` audio backend (recorded and analysed on the host): tones at the right frequency and level, correct channels, bit-exact data, 90 s with no gap on both kernels, system beep, `SNDSetVolume` in 2 dB steps. **Not yet heard through a real audio backend.** On the stock kernel it keeps QEMUIdle from napping while sound plays (a full host core); sounds over about 100 s can lose their end there. |
-| QEMUPower 1.0 | none (the Cuda's restart command) | Works under QEMU 8.2 on the stock and the patched kernel: guest `reboot` came back 15 times out of 15 (0 of 5 without it); `halt` ends QEMU with or without it. |
-| Kernel patches (`tools/rhap-qemu-kernel.py`) | `heathrow-levels`, `timebase-of`, `rtc-trust` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak, and with `rtc-trust` the host's date at boot from a disk a year old; byte-identical after undo. See `KERNEL-PATCHES.md`. |
+| QEMUPower 1.0 | none (the Cuda's restart command) | Works under QEMU 8.2 on the stock and the patched kernel: guest `reboot` came back 15 times out of 15 on g3beige (0 of 5 without it), and once on mac99 with Cuda; `halt` ends QEMU with or without it. On mac99 with the PMU it declines, and `reboot` does not restart there. |
+| Kernel patches (`tools/rhap-qemu-kernel.py`) | g3beige: `heathrow-levels`, `timebase-of`, `rtc-trust`; mac99: `mpic-sources`, `mpic-mask-unknown`, `pmu-gpio1-off` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak, and with `rtc-trust` the host's date at boot from a disk a year old; byte-identical after undo. With the three mac99 patches (and `timebase-of`) both mac99 variants reach the login window and the desktop. See `KERNEL-PATCHES.md`. |
 
 For every emulated device, the driver behind it and the remaining gaps, see
 `DRIVER-LANDSCAPE.md`.
@@ -51,8 +54,10 @@ shows QEMU's OpenBIOS; QEMUPower likewise). The four device drivers
 **poll** their devices instead of using interrupts, because PCI interrupts
 do not work for the stock kernel on QEMU's PowerPC Mac machines: on
 g3beige they cause an interrupt storm that hangs the guest, and on mac99
-they are never delivered (`VIRTIO-NOTES.md` §5). The optional `heathrow-levels` kernel patch fixes this on g3beige; the
-drivers poll either way.
+the kernel has no interrupt id for half of the PCI interrupt lines
+(`VIRTIO-NOTES.md` §5). The optional `heathrow-levels` kernel patch fixes
+this on g3beige, `mpic-sources` on mac99 (`KERNEL-PATCHES.md`); the drivers
+poll either way.
 
 Every number below was measured in this work unless marked otherwise.
 Timings are host wall-clock seconds. They are single runs on a shared
@@ -67,10 +72,11 @@ The release holds one tar per driver (`QEMUTablet-bundle.tar`,
 `QEMUVirtioNet-bundle.tar`, `QEMUIdle-bundle.tar`, `QEMUES1370-bundle.tar`,
 `QEMUPower-bundle.tar`) and the guest installer
 `install-qemu-drivers.sh`; it also carries copies of the host tools
-`rhap-add-drivers.py` and `rhap-qemu-kernel.py` and of the guest script
-`install-dec21143.sh`, which are in this source tree as well. See "Installing the drivers" below.
+`rhap-add-drivers.py` and `rhap-qemu-kernel.py` and of the guest scripts
+`install-dec21143.sh` and `prepare-mac99.sh`, which are in this source tree
+as well. See "Installing the drivers" below.
 
-## Two ways to run it
+## Three ways to run it
 
 1. **Stock kernel** (nothing changed in the guest's kernel): `-icount
    shift=auto` for correct time, and the polled drivers QEMUVirtioNet and
@@ -90,20 +96,47 @@ The release holds one tar per driver (`QEMUTablet-bundle.tar`,
        tools/rhap-qemu-kernel.py rhapsody.img status
        tools/rhap-qemu-kernel.py rhapsody.img apply all            # dry run
        tools/rhap-qemu-kernel.py rhapsody.img apply all --write
-       # in the guest, once, as root:  sh install-dec21143.sh
+       tools/rhap-add-drivers.py rhapsody.img --dec21143 --write   # DEC 21143 table
        scripts/rhapsody-qemu.sh rhapsody.img --patched-kernel
+
+   The DEC 21143 table can instead be made in a running guest, once, as
+   root: `sh install-dec21143.sh` (the same file and line).
 
    `tools/rhap-qemu-kernel.py rhapsody.img undo all --write` puts the
    kernel back; the image was byte-identical afterwards in the tests.
-   `all` includes the third patch, `rtc-trust` (the host's date at boot;
-   see "Date/time" below). It needs no QEMU option and is independent of
-   the other two, so it can also be applied alone to an image run on the
+   `all` applies all six patches: the two this layout needs
+   (`heathrow-levels`, `timebase-of`), `rtc-trust` (the host's date at
+   boot; see "Date/time" below) and the three for mac99 (item 3), which
+   the g3beige code paths never reach; an image with all six boots on
+   g3beige as before. `rtc-trust` needs no QEMU option and is independent
+   of the others, so it can also be applied alone to an image run on the
    stock-kernel layout:
    `tools/rhap-qemu-kernel.py rhapsody.img apply rtc-trust --write`.
 
+3. **mac99** (QEMU's New World machine: UniNorth, KeyLargo, OpenPIC; the
+   kernel's "Sawtooth" code, as on the Power Mac G4 MDD after its
+   `PowerMac3,1` spoof): the same patched image, plus one change to the
+   start-up script (the Floppy driver panics the kernel there):
+
+       tools/rhap-qemu-kernel.py rhapsody.img apply all --write
+       tools/rhap-add-drivers.py rhapsody.img --dec21143 --comment-out Floppy          # dry run
+       tools/rhap-add-drivers.py rhapsody.img --dec21143 --comment-out Floppy --write
+       scripts/rhapsody-qemu.sh rhapsody.img --mac99          # PMU, USB keyboard
+       scripts/rhapsody-qemu.sh rhapsody.img --mac99=cuda     # Cuda, ADB keyboard
+
+   `--comment-out Floppy` and `--dec21143` (the DEC 21143 table for the
+   `tulip` NIC, as in item 2) can go into the same `rhap-add-drivers.py`
+   run as the driver bundles. In a running guest, `sh prepare-mac99.sh`
+   (from `guest/`) as root comments the Floppy line out instead (harmless
+   on g3beige). Details, causes and limits: "Machines and CPUs" below and
+   KERNEL-PATCHES.md, "mac99". Checked on fresh copies of the clean
+   post-install image with exactly these host steps and the five driver
+   bundles: both variants reached the Setup Assistant with BOOTP over
+   `tulip` (1 run each).
+
 ## Recommended command line (stock kernel)
 
-`scripts/rhapsody-qemu.sh DISK [-s] [-g WxHxD] [-m MB] [-p PORTBASE] [-n] [-d gtk|sdl|vnc=:1|none] [-f NDRV] [-x ARGS] [-a AUDIO] [--patched-kernel] [--print]`
+`scripts/rhapsody-qemu.sh DISK [-s] [-g WxHxD] [-m MB] [-p PORTBASE] [-n] [-d gtk|sdl|vnc=:1|none] [-f NDRV] [-x ARGS] [-a AUDIO] [--patched-kernel] [--mac99[=cuda]] [--print]`
 runs (with `qemu_vga.ndrv` found in `DIR`):
 
     qemu-system-ppc -L DIR \
@@ -117,7 +150,10 @@ runs (with `qemu_vga.ndrv` found in `DIR`):
 
 `--print` shows the command line without starting QEMU. `--patched-kernel`
 switches to the patched-kernel layout (no `-icount`, `tulip` instead of
-virtio-net, `-usb -device usb-kbd,port=2`; see KERNEL-PATCHES.md). `-x` adds QEMU
+virtio-net, `-usb -device usb-kbd,port=2`; see KERNEL-PATCHES.md).
+`--mac99` (PMU, USB) and `--mac99=cuda` (Cuda, ADB) run QEMU's New World
+machine instead; they need the mac99 kernel patches and the Floppy line
+commented out (see "Three ways to run it"). `-x` adds QEMU
 arguments (for example a second disk), `-n` leaves out the network. The
 QEMU binary can be changed with the `QEMU` environment variable.
 
@@ -130,7 +166,7 @@ Why each part is there:
 
 | Option | Reason (evidence in Phase 1) |
 |---|---|
-| `-M g3beige -cpu g3` | The only machine type that boots the stock kernel to the desktop. mac99 either has an interrupt storm or loses interrupts. `-cpu 7400`, `750cx` and `7447` also boot (single user in 22 s). `-smp` cannot be used: g3beige supports one CPU. |
+| `-M g3beige -cpu g3` | The only machine type that boots the stock kernel to the desktop. mac99 needs kernel patches and one start-up line commented out (see "Machines and CPUs"). `-cpu 7400`, `750cx` and `7447` also boot (single user in 22 s). `-smp` cannot be used: g3beige supports one CPU. |
 | `-icount shift=auto` | Keeps the guest clock at real time **and** avoids the CPU-speed overflow, with the **unpatched** kernel. No kernel patch is needed. (With the `timebase-of` kernel patch it can be left out; see KERNEL-PATCHES.md.) |
 | `-L DIR` | Lets QEMU find `qemu_vga.ndrv` (part of QEMU, not included here; see below). OpenBIOS attaches it and Rhapsody's NDRV shim runs it. This gives correct 16/32-bit colour and a resolution list in Monitors. |
 | `-g 1024x768x32` | The start-up mode. Any mode in the NDRV's list works. Without the NDRV only `x8` depths display correctly, so the script then starts at `800x600x8`. |
@@ -235,25 +271,48 @@ Findings:
 
 ### Machines and CPUs
 - `-M g3beige`: works (all of the above).
-- `-M mac99,via=pmu` (default USB, PMU): the kernel calls the machine a
-  "Sawtooth class machine" and hangs right after `Registering:
-  /pci@f2000000` in an interrupt storm. The CPU spends all its time in
-  `_mpic_interrupt_initialize+0x66c`, called from `_set_priority_level`.
-- `-M mac99,usb=off` (cuda): reaches the single-user prompt. The second
-  ATA channel's interrupts go astray (`{MPIC INT 14}`, `hc1: interrupt
-  timeout`, `ATAPI Command 12 failed`), but the boot disk works.
-  Multi-user was not tested. The boot-device syntax is the same
-  (`hd:6,\\:tbxi`).
+- `-M mac99` (New World): boots to the login window and the Workspace
+  desktop with the kernel patches `timebase-of`, `mpic-sources`,
+  `mpic-mask-unknown` and `pmu-gpio1-off`, and the Floppy driver's start-up
+  line commented out (it panics the kernel there): from the host with
+  `tools/rhap-add-drivers.py IMAGE --comment-out Floppy --write`, or with
+  `guest/prepare-mac99.sh` run once in the guest. Launcher: `--mac99` or
+  `--mac99=cuda`. Causes and measurements are in KERNEL-PATCHES.md,
+  "mac99".
+  - `via=pmu` (the default; PMU, QEMU's USB keyboard and mouse): input by
+    the USB keyboard and the virtio tablet; network by tulip (stock DEC
+    driver, interrupts) or virtio-net; `halt` works; `reboot` does not
+    restart (the firmware dies on the stale BATs, and QEMUPower handles
+    only Cuda): quit and relaunch QEMU.
+  - `usb=off` (Cuda, ADB): also needs an Open Firmware `nvramrc` (the
+    launcher passes it) because the kernel's `/dev/nvram` probe would
+    fault; ADB keyboard; `reboot` works with QEMUPower.
+  - Without the patches: with PMU, an interrupt storm right after
+    `Registering: /pci@f2000000` (QEMU's PMU interrupt line, OpenPIC
+    source 47); with Cuda, `{MPIC INT 14}` and `hc1: interrupt timeout`
+    (no kernel id for the second ATA channel's source), then a fault in
+    `nvram` during start-up.
+  - The boot-device syntax is the same (`hd:6,\\:tbxi`). `-icount` does
+    not give correct time on mac99 (its timebase is 100 MHz with a 100 MHz
+    bus); `timebase-of` does.
+  - Limits seen (one CPU only, as on g3beige): `sungem` stalls after a few
+    connections (use tulip); one Cuda boot in ten stopped in OpenBIOS
+    ("No valid state has been set by load or init-program") and needed a
+    relaunch; `-s` in `boot-args` did not give single-user mode (1 run);
+    Rhapsody cannot read or set Open Firmware variables there (use
+    `-prom-env`); the CPU speed the kernel prints is wrong (time is not
+    affected).
 - `-cpu 7400`, `750cx`, `7447` on g3beige: boot to single user (22.1 s
   each, icount auto).
-- `-smp 2`: QEMU refuses ("max CPUs supported by machine 'g3beige' is 1").
+- `-smp 2`: QEMU refuses ("max CPUs supported by machine 'g3beige' is 1";
+  the same for mac99).
 
 ### Network with the stock drivers
 | Device | Result |
 |---|---|
 | `-device tulip,romfile=` (DEC 21143, 1011:0019), g3beige | The stock `DEC21x4Ethernet` table does not list `pci1011,19`. A copy of its table with the ID added (`DEC21143Q.config`, no `_reloc`) makes the **built-in** DEC21x4 class bind (`en0`, MAC read, MII link PASS). The first `ifconfig en0 up` then **hangs the guest in an interrupt storm**: QEMU models Heathrow inputs 20–28 as level-only; the kernel's Heathrow handler reads only the event registers (traced: `heathrow_read 0x20/0x10 = 0`, about 300,000 times in 0.3 s). With the `heathrow-levels` kernel patch this works (KERNEL-PATCHES.md). |
-| tulip on `mac99,usb=off` | Binds and reports the link. QEMU's trace shows ARP going out, the reply arriving and `tulip_irq ... assert`, but the interrupt never reaches the driver: `ping` → "Host is down", Opkts 0. |
-| `sungem` / UniNEnet on mac99 | Not tested. The mac99 interrupt problems above affect any PCI NIC there. |
+| tulip on `mac99` | Without `mpic-sources`: binds and reports the link, but its interrupt (OpenPIC source 29 or 30, depending on the slot) has no kernel id and never reaches the driver: `ping` → "Host is down", Opkts 0. With it: works like on g3beige (BOOTP, telnet, ping about 1 ms). |
+| `sungem` / `drvPPCGem` on mac99 | Binds and works for a few connections, then traffic stops. One cause is a QEMU 8.2 bug in its MAC-interrupt cascade (KERNEL-PATCHES.md, "mac99"); a full fix was not found. Use tulip. |
 | `pci-ohci` + `usb-tablet`, g3beige | `Registering: USBCMD [usb]` appears and boot is fine, but the tablet is never enumerated (QEMU `info usb`: `Device 0.0`, never given an address). The same PCI interrupt problem applies. With the `heathrow-levels` patch, USB keyboard and mouse work and the tablet is enumerated but not driven: it is not a boot-protocol device (KERNEL-PATCHES.md). |
 | **`virtio-net-pci` + QEMUVirtioNet** (new, polled) | Works: BOOTP address 10.0.2.15 at boot, ping, telnet, ftp. See Phase 2. |
 
@@ -363,6 +422,8 @@ Assistant. It needs Python 3 (standard library only) and no guest.
     tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar QEMUES1370-bundle.tar QEMUPower-bundle.tar --write
     tools/rhap-add-drivers.py rhapsody.img --list
     tools/rhap-add-drivers.py rhapsody.img --remove QEMUIdle --write
+    tools/rhap-add-drivers.py rhapsody.img --dec21143 --write             # tulip table (patched kernel)
+    tools/rhap-add-drivers.py rhapsody.img --comment-out Floppy --write    # for -M mac99
     tools/rhap-add-drivers.py rhapsody.img --undo rhapsody.img.rhap-add-drivers-DATE.undo
 
 The first command only prints the plan; `--write` applies it. The tool does
@@ -374,7 +435,13 @@ what `install-qemu-drivers.sh` does in the guest: each bundle goes to
 the bundles in the same order). A bundle that is already installed and
 identical, and a line that is already there, are left alone, so running it
 twice changes nothing. `--remove NAME` takes the bundle and its line out;
-`--no-boot-line` installs the files only. Any bundle tar with one
+`--no-boot-line` installs the files only; `--dec21143` also installs the
+DEC 21143 table for QEMU's `tulip` NIC, made from the image's own
+DEC21x4Ethernet table exactly as `install-dec21143.sh` makes it in the
+guest; `--comment-out NAME` turns
+`    driverLoader D=NAME` into `#   driverLoader D=NAME` and leaves the
+bundle (for mac99: `--comment-out Floppy`, the same change as
+`guest/prepare-mac99.sh`). Any bundle tar with one
 `NAME.config` directory holding `Default.table` and `NAME_reloc` works,
 for example `PPCSnapper-bundle.tar` from rhapsody-drivers-mdd (whose own
 package puts its line after the Burgundy block instead).
@@ -738,8 +805,7 @@ server … press 'c'". Press `c`.
 - **Unverified**:
   - the interactive GTK/SDL/VNC pointer behaviour (only QMP was
     available here);
-  - mac99 multi-user;
-  - sungem;
+  - sungem beyond a few connections;
   - the transitional virtio-net ID;
   - tap networking;
   - long-run stability (test runs here lasted up to about 30 minutes);
@@ -751,13 +817,14 @@ server … press 'c'". Press `c`.
 |---|---|
 | `README.md` | this file |
 | `VIRTIO-NOTES.md` | guide to writing virtio drivers for this OS (verified vs spec-only statements marked) |
-| `KERNEL-PATCHES.md` | the three optional QEMU kernel patches: what they change, why, measurements, the tool |
+| `KERNEL-PATCHES.md` | the six optional QEMU kernel patches (three for g3beige-era problems, three for mac99): what they change, why, measurements, the tool |
 | `tools/rhap-qemu-kernel.py` | applies and removes the kernel patches on a raw disk image from the host (dry run unless `--write`) |
 | `guest/install-dec21143.sh` | optional guest step for the patched kernel: lets the stock DEC21x4 driver bind to QEMU's `tulip` |
+| `guest/prepare-mac99.sh` | guest step for `-M mac99`: comments out the Floppy driver line (harmless on g3beige); `tools/rhap-add-drivers.py --comment-out Floppy` does the same from the host |
 | `drivers/*.drvproj` | driver sources (`gnumake` in the guest) |
 | `drivers/common/virtio_pci.[ch]` | the shared virtio 1.0 transport (reference copy; see above) |
 | `guest/install-qemu-drivers.sh` | guest-side installer (bundles → `/private/Drivers/ppc`, boot hook); also a release asset |
-| `scripts/rhapsody-qemu.sh` | host launcher with the recommended configuration; finds `qemu_vga.ndrv` or falls back to 8-bit colour; `--patched-kernel` for a patched image |
+| `scripts/rhapsody-qemu.sh` | host launcher with the recommended configuration; finds `qemu_vga.ndrv` or falls back to 8-bit colour; `--patched-kernel` for a patched image; `--mac99[=cuda]` for QEMU's New World machine |
 | `scripts/make-driver-disk.sh` | builds a raw disk carrying the bundles and the installer, for a guest without network |
 | `tools/tn.py` | minimal scriptable telnet client: logs in through the forwarded telnet port, runs one command, prints the session |
 | `tools/rhap-add-drivers.py` | installs driver bundles into a raw Rhapsody disk image from the host, without booting it (see "Installing the drivers") |
