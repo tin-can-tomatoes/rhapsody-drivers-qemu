@@ -91,6 +91,36 @@ PATCHES = [
             site(0x0b5718, 0x41850010, 0x41850084, "bt cr1.gt,0xb579c (clock after 1971: keep it, return)"),
         ],
     },
+    # ---- -M mac99 (New World: UniNorth, KeyLargo, OpenPIC).  Data and code
+    # of the kernel's Sawtooth/OpenPIC support only; the g3beige (Heathrow)
+    # paths never use them.  See KERNEL-PATCHES.md, "mac99".
+    {
+        "name": "mpic-sources",
+        "title": "mac99: give OpenPIC sources 14, 29, 30 (QEMU's IDE1, PCI INTC/INTD) a kernel interrupt id",
+        "sites": [
+            # _sawtooth_interrupts (__DATA 0x2865f4): one 16-byte entry per
+            # OpenPIC source, word 3 = the kernel's interrupt id (-1 = none)
+            site(0x2866e0, 0xFFFFFFFF, 0x0000004E, "source 14 (ata-3@21000, kernel irq 22) -> id 0x4e"),
+            site(0x2867d0, 0xFFFFFFFF, 0x0000005D, "source 29 (PCI INTC, kernel irq 5) -> id 0x5d"),
+            site(0x2867e0, 0xFFFFFFFF, 0x0000005E, "source 30 (PCI INTD, kernel irq 6) -> id 0x5e"),
+        ],
+    },
+    {
+        "name": "mpic-mask-unknown",
+        "title": "OpenPIC dispatch: mask a source with no handler instead of printing {MPIC INT n} for ever",
+        "sites": [
+            # dispatch loop (_mpic_interrupt_initialize+0x6b4); r4 = vector = source
+            site(0x2288b8, 0x387E8F60, 0x68830018, "xori r3,r4,24      (was: format string for printf)"),
+            site(0x2288bc, 0x4BE8EDD9, 0x4BFFFF09, "bl 0x2287c4        (mask the source; was bl _printf)"),
+        ],
+    },
+    {
+        "name": "pmu-gpio1-off",
+        "title": "mac99,via=pmu: never attach OpenPIC source 47 (QEMU's PMU interrupt line, GPIO1)",
+        "sites": [
+            site(0x2868f0, 0x00000101, 0xFFFFFFFF, "_sawtooth_interrupts[47] id 0x101 -> none"),
+        ],
+    },
 ]
 
 # Sites of the MDD patches in rhapsody-patcher-common core.c (file offsets),
@@ -268,7 +298,7 @@ def main(argv):
         return 0
     if argv[1:] == ["--list"]:
         for p in PATCHES:
-            print("%-16s %s (%d words)" % (p["name"], p["title"], len(p["sites"])))
+            print("%-17s %s (%d words)" % (p["name"], p["title"], len(p["sites"])))
             for s in p["sites"]:
                 print("    VA 0x%06x  file 0x%06x  %08X -> %08X  %s" % (s["va"], s["off"], s["orig"], s["new"], s["note"]))
         return 0
@@ -303,7 +333,7 @@ def main(argv):
     states = {p["name"]: state(disk, p) for p in PATCHES}
     if cmd == "status":
         for p in PATCHES:
-            print("%-16s %s" % (p["name"], states[p["name"]]))
+            print("%-17s %s" % (p["name"], states[p["name"]]))
         return 0
     want_new = (cmd == "apply")
     todo = []

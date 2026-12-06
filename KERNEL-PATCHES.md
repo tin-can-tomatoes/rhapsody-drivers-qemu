@@ -1,7 +1,10 @@
 # Kernel patches for running Rhapsody 5.6 (Mac OS X Server 1.2v3) under QEMU
 
-Three small binary patches let the stock 1.2v3 kernel (kernel-190.1,
-`/mach_kernel`, 2,983,828 bytes) run well as a QEMU `g3beige` guest:
+Six small binary patches for the stock 1.2v3 kernel (kernel-190.1,
+`/mach_kernel`, 2,983,828 bytes) under QEMU. The first three came out of
+the work on `g3beige` and let the kernel run well there (`heathrow-levels`
+is for g3beige only; `timebase-of` and `rtc-trust` work on both machines,
+and mac99 needs `timebase-of`):
 
 | Patch | Fixes | Words |
 |---|---|---|
@@ -9,14 +12,26 @@ Three small binary patches let the stock 1.2v3 kernel (kernel-190.1,
 | `timebase-of` | Guest time without `-icount`. The kernel takes the timebase rate from the Open Firmware device tree instead of a speed test that goes wrong under emulation. The guest gets correct time at full emulation speed, with no `-icount` and no "clock" patch. | 11 |
 | `rtc-trust` | The date at boot. The kernel keeps the clock QEMU's Cuda reports (the host's) instead of replacing it with the root file system's last-write time when the two differ by more than 90 days, and no longer writes that wrong date back into QEMU's clock. Independent of the other two; works with or without `-icount`. | 2 |
 
+The other three are for QEMU's New World machine, `-M mac99` (section
+"mac99" below); with them and `timebase-of` the kernel boots there to the
+desktop. The g3beige code paths never reach them:
+
+| Patch | Fixes | Words |
+|---|---|---|
+| `mpic-sources` | The kernel's OpenPIC table has no interrupt id for the sources QEMU uses for the second ATA channel and for PCI INTC/INTD, so those interrupts are never dispatched. | 3 |
+| `mpic-mask-unknown` | An OpenPIC source with no handler is masked instead of printing `{MPIC INT n}` for every occurrence. | 2 |
+| `pmu-gpio1-off` | With `via=pmu`: QEMU's PMU interrupt line, which this kernel never acknowledges, is never attached (it caused the interrupt storm). | 1 |
+
 `tools/rhap-qemu-kernel.py` applies and removes them on a raw disk image
-from the host. It is Python 3, standard library only.
+from the host. It is Python 3, standard library only. `apply all` applies
+all six, so one image serves both machines: an image with all six patches
+still boots on g3beige (rig B layout, see "mac99" for the runs).
 
 **These patches are for QEMU images only.** The reasons each would or would
 not matter on real hardware are given below.
 
-Everything here was observed under QEMU 8.2 (`qemu-system-ppc -M g3beige`)
-on a Linux host, with input injected through QMP; nothing was tried on a
+Everything here was observed under QEMU 8.2 (`qemu-system-ppc -M g3beige`,
+and `-M mac99` where it says so) on a Linux host, with input injected through QMP; nothing was tried on a
 real Mac. Measurements are host wall-clock seconds from single runs on a
 shared 4-core host, so expect about ±10 %.
 
@@ -78,6 +93,10 @@ table, with `pci1011,19` added to `"Matching"` and no `"Server Name"`
 (the class is built into the kernel, so nothing is loaded). It then adds
 `driverLoader D=DEC21143Q` to `/etc/startup/0700_Devices`. It does not
 copy any Apple file. Remove it by deleting that line and the bundle.
+From the host, `tools/rhap-add-drivers.py IMAGE --dec21143 --write` makes
+the same bundle from the image's own table and adds the same line (the
+table it wrote was byte-identical to the script's), so a clean image has
+`tulip` networking from its first boot; `--remove DEC21143Q` takes it out.
 
 For a quick boot with a NIC, also set `HOSTNAME=...`, `ROUTER=10.0.2.2`
 and `APPLETALK=-NO-` in `/etc/hostconfig`. Otherwise the boot waits at
@@ -352,6 +371,109 @@ tested on real hardware. **Intended for QEMU images only.**
   battery would only lose the 90-day check; one with a dead battery reads
   a pre-1970 time and keeps the stock behaviour (inferred).
 
+### mac99
+For `-M mac99` (UniNorth, KeyLargo, OpenPIC). All observations are from
+QEMU 8.2 with its own OpenBIOS. The kernel runs its "Sawtooth class"
+code there, as it does on the Power Mac G4 MDD after its `PowerMac3,1`
+spoof.
+
+**What else is needed.** `timebase-of` (QEMU's mac99 timebase is 100 MHz
+with a 100 MHz `bus-frequency`, so the stock speed test gives a guest
+clock about 0.9x real time with `-icount shift=auto` and about 4x without
+it; with `timebase-of`, `sleep 60` takes 60.1-60.2 s); the Floppy driver's
+start-up line commented out (from the host with `tools/rhap-add-drivers.py
+IMAGE --comment-out Floppy --write`, or in the guest with
+`guest/prepare-mac99.sh`); and, for `usb=off` (Cuda), an Open Firmware
+`nvramrc` (below). `scripts/rhapsody-qemu.sh --mac99[=cuda]` sets up the
+rest. `heathrow-levels` may stay applied; it is not reached on mac99.
+
+**Interrupt numbering.** The kernel calls an Open Firmware interrupt *n*
+"irq *n* XOR 24" (`ata-3@20000`, `interrupts` 0xd, prints as "irq 21"),
+and maps it back to an OpenPIC source through `_sawtooth_interrupts`
+(__DATA 0x2865f4): one 16-byte entry per source, word 3 = the kernel's
+interrupt id, -1 = none. Registration looks the id up; the enable routine
+(0x228754) unmasks the source directly; the dispatch loop (0x228834) reads
+the vector (= source) from IACK, writes EOI, and calls the entry's handler
+or prints `{MPIC INT n}`.
+
+**mpic-sources.** QEMU wires `ata-3@21000` to source 14 and INTA-D of all
+three UniNorth buses to sources 27-30, swizzled by slot (QEMU
+`hw/misc/macio/macio.c`, `hw/ppc/mac_newworld.c`,
+`hw/pci-host/uninorth.c`; OpenBIOS's `interrupt-map` matches). The table
+has ids for 27 and 28 but not for 14, 29, 30. A driver's interrupt there is
+registered under id -1 (the lookup lands on slot 0) while the enable
+routine unmasks the real source, which then has no handler: `{MPIC INT 14}`,
+`hc1: interrupt timeout`; a NIC on 29/30 never sees an interrupt.
+
+    VA 0x2866e0  FFFFFFFF -> 0000004E   source 14 -> id 0x4e
+    VA 0x2867d0  FFFFFFFF -> 0000005D   source 29 -> id 0x5d
+    VA 0x2867e0  FFFFFFFF -> 0000005E   source 30 -> id 0x5e
+
+The ids are used by no other code (the only ids the kernel passes as
+literals are 6 and 137). For these __DATA words, too, file offset = VA -
+0x5000 (vmaddr 0x239000, file offset 0x234000). With the patch the second
+channel and QEMU's DVD-ROM register, and tulip works interrupt-driven on
+source 27 (`via=pmu` layout) and 30 (`usb=off` layout).
+
+**pmu-gpio1-off and mpic-mask-unknown.** QEMU's PMU signals events only on
+its GPIO1 line (OpenPIC source 47, level), and asserts it from the first
+one-second tick, because its interrupt mask resets to ADB|TICK (QEMU
+`hw/misc/macio/pmu.c`). This kernel's ApplePMU takes PMU requests from
+VIA CB1 instead (IER bit 0x10, `-EnablePMUInterrupt` 0x158748), which
+QEMU's PMU never raises. A `PPCKernBusInterrupt` (irq 0x37, i.e. source
+47) is still attached early, with the generic handler 0x1c4594, which masks
+the line only when a client took the interrupt; nobody does, so the level
+line re-enters the dispatch loop for ever (seen: NIP in the loop, the
+table's only handlers at 25 and 47). Deleting the `interrupts` property of
+`extint-gpio1` and/or `programmer-switch` did not stop the attach; where
+irq 0x37 comes from was not found. `pmu-gpio1-off` removes the id of
+source 47, so the attach is refused; `mpic-mask-unknown` makes the dispatch
+loop mask a source without a handler (otherwise the still-unmasked source
+47 printed `{MPIC INT 47}` without end).
+
+    VA 0x2868f0  00000101 -> FFFFFFFF   source 47: no id
+    VA 0x2288b8  387E8F60 -> 68830018   xori r3,r4,24   (r4 = vector)
+    VA 0x2288bc  4BE8EDD9 -> 4BFFFF09   bl 0x2287c4     (the kernel's mask routine; was bl _printf)
+
+**Not kernel patches, but needed:**
+- *Floppy*: `Floppy.config` has no `"Matching"`, so its probe always runs;
+  it assumes a floppy when there is no PMU (and with a PMU when mac-io byte
+  0x35 reads 0, as under QEMU), then registers the SWIM interrupt by its
+  fixed id 0x88, which only the Old World tables have: `mpic_register_int:
+  Interrupt 136 not found` (panic). `rhap-add-drivers.py --comment-out
+  Floppy` (host) or `guest/prepare-mac99.sh` (guest) comments the driver
+  out; QEMU has no floppy on g3beige either.
+- *NVRAM, Cuda only*: without a PMU the kernel's `/dev/nvram` probe
+  (`_nvprobe` 0x151c98) treats a 2-cell `reg` of the `nvram` node as an Old
+  World NVRAM inside mac-io; OpenBIOS's `/nvram@fff04000` then gives
+  0x80000000 + 0xfff04000 = 0x7ff04000, and `nvram` in
+  `/etc/startup/0200_Tune` faults there. The launcher's `nvramrc` gives
+  the node a 12-byte `reg`, which the probe ignores, so `nvram` reports
+  "Operation not supported by device" and start-up goes on. With a PMU the
+  kernel uses its Sawtooth flash code instead (no fault; `nvram` finds no
+  partition).
+
+**Real hardware.** All three are for QEMU only. `mpic-sources` and
+`pmu-gpio1-off` change what the kernel does with KeyLargo sources 14, 29,
+30 and 47, which mean other things on a real Mac; `mpic-mask-unknown`
+would only change the handling of an interrupt nobody handles. None was
+tried on real hardware. On g3beige none of them is reached: an image with
+five patches (all but `rtc-trust`) booted there to multi-user (rig B, 2
+runs), and a clean post-install image with all six (`apply all`) and the
+DEC table reached the Setup Assistant on rig B with BOOTP over tulip (1
+run).
+
+**Seen but not fixed.** `reboot` with `via=pmu`: QEMU resets, the firmware
+dies on the stale BATs as on g3beige, and QEMUPower handles only Cuda.
+`sungem` with the stock `drvPPCGem`: works for a few connections, then
+stops; QEMU 8.2's `sungem_eval_cascade_irq()` has the MAC status and mask
+operands swapped, so the driver's mask-all writes set RXMAC, which the
+driver leaves enabled, and the line stays asserted (millions of status
+reads); masking RXMAC in the driver alone did not cure the stall. The CPU
+speed the kernel reports with `timebase-of` is wrong on mac99 (900 MHz in
+the device tree, "200000000 Hz" printed): `_derive_from_of` computes clock
+x 4 in a signed 32-bit word; time is not affected.
+
 ## Investigated, no patch
 - **`halt`**: no patch needed. `cuda_restart(1)` sends its PMU-style
   0x7E to the power-controller object, which on g3beige is the AppleCuda
@@ -365,8 +487,6 @@ tested on real hardware. **Intended for QEMU images only.**
 
 ## Not verified
 - Real hardware, for any of the patches.
-- `-M mac99`: its OpenPIC path is a different handler and is not changed
-  by `heathrow-levels`.
 - USB storage, hubs and audio devices.
 - Interactive QEMU windows (all input here went through QMP).
 - Long runs beyond the 20-minute soak.
@@ -377,6 +497,9 @@ tested on real hardware. **Intended for QEMU images only.**
 - `rtc-trust` was tested on the two development images only, not on the
   clean post-install image, and not with `-rtc base=localtime` or other
   `-rtc` settings.
+- mac99: only QEMU's default CPU there (a 7400) and up to 2 GB; no session
+  longer than about 20 minutes; the ADB mouse of the Cuda variant, USB
+  mice, hubs and storage; writing NVRAM from the guest with the PMU.
 
 ## What interrupts would give the polled drivers
 These drivers were not changed. With `heathrow-levels`:
@@ -400,5 +523,7 @@ These drivers were not changed. With `heathrow-levels`:
 | `tools/rhap-qemu-kernel.py` | the patch tool, with the patch table as data |
 | `guest/install-dec21143.sh` | optional: lets the stock DEC driver bind to QEMU's `tulip` |
 | `scripts/rhapsody-qemu.sh --patched-kernel` | launcher mode for a patched image |
+| `scripts/rhapsody-qemu.sh --mac99[=cuda]` | launcher mode for `-M mac99` (PMU by default, or Cuda with the `nvramrc`) |
+| `guest/prepare-mac99.sh` | guest step for mac99: comments out the Floppy driver line (`tools/rhap-add-drivers.py --comment-out Floppy` does the same from the host) |
 
 Licensed under the MIT License; see [LICENSE](LICENSE).

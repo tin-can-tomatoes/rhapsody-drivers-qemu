@@ -27,6 +27,16 @@
 #                     no -icount, tulip NIC (stock DEC21x4 driver, needs the
 #                     guest's DEC21143Q table) instead of virtio-net, and a
 #                     USB keyboard; the virtio tablet stays
+#   --mac99[=pmu|cuda] QEMU's New World machine (-M mac99) instead of
+#                     g3beige.  Needs the kernel patches timebase-of,
+#                     mpic-sources, mpic-mask-unknown and (pmu) pmu-gpio1-off,
+#                     and the Floppy driver line commented out (README.md,
+#                     "Three ways to run it").  pmu (default): PMU and QEMU's
+#                     USB keyboard and mouse, like the real machines; "reboot"
+#                     does not restart.  cuda: Cuda with ADB keyboard and
+#                     mouse, plus an Open Firmware nvramrc that keeps
+#                     /dev/nvram from faulting; "reboot" works with QEMUPower.
+#                     No -icount; tulip NIC as with --patched-kernel
 #   --print           print the QEMU command line instead of running it
 #
 #   Environment: QEMU (default qemu-system-ppc), QEMU_VGA_NDRV (as -f).
@@ -53,7 +63,7 @@ NDRV_NAME=qemu_vga.ndrv
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 QEMU=${QEMU:-qemu-system-ppc}
 DISK=""; BOOTARGS="-v"; G=""; MEM=256; PB=10000; NET=1; DISP=gtk; EXTRA=""
-NDRV=${QEMU_VGA_NDRV:-}; PRINT=0; PATCHED=0; AUDIO=
+NDRV=${QEMU_VGA_NDRV:-}; PRINT=0; PATCHED=0; AUDIO=; MAC99=
 while [ $# -gt 0 ]; do
     case "$1" in
         -s) BOOTARGS="-v -s";;
@@ -66,14 +76,16 @@ while [ $# -gt 0 ]; do
         -x) EXTRA="$2"; shift;;
         -a) AUDIO="$2"; shift;;
         --patched-kernel) PATCHED=1;;
+        --mac99|--mac99=pmu) MAC99=pmu; PATCHED=1;;
+        --mac99=cuda) MAC99=cuda; PATCHED=1;;
         --print|--dry-run) PRINT=1;;
-        -h|--help) sed -n '2,33p' "$0"; exit 0;;
+        -h|--help) sed -n '2,43p' "$0"; exit 0;;
         -*) echo "unknown option $1" >&2; exit 2;;
         *) DISK="$1";;
     esac
     shift
 done
-[ -n "$DISK" ] || { sed -n '2,33p' "$0" >&2; exit 2; }
+[ -n "$DISK" ] || { sed -n '2,43p' "$0" >&2; exit 2; }
 case "$DISK" in *.qcow2) FMT=qcow2;; *) FMT=raw;; esac
 
 # find_ndrv: print the directory that holds qemu_vga.ndrv, or nothing.
@@ -124,7 +136,12 @@ fi
 # Build the command line in "$@" so that arguments with spaces stay intact.
 set -- "$QEMU"
 [ -n "$NDRV_DIR" ] && set -- "$@" -L "$NDRV_DIR"
-set -- "$@" -M g3beige -cpu g3 -m "$MEM" -g "$G"
+case "$MAC99" in
+    # mac99: default CPU (PowerPC 7400); one CPU only (QEMU 8.2 refuses -smp 2)
+    pmu) set -- "$@" -M mac99,via=pmu -m "$MEM" -g "$G";;
+    cuda) set -- "$@" -M mac99,usb=off -m "$MEM" -g "$G";;
+    *) set -- "$@" -M g3beige -cpu g3 -m "$MEM" -g "$G";;
+esac
 # Stock kernel: -icount shift=auto keeps guest time right.  Patched kernel
 # (timebase-of): time is right without it, at full emulation speed.
 [ "$PATCHED" = 1 ] || set -- "$@" -icount shift=auto
@@ -134,7 +151,8 @@ set -- "$@" -drive "file=$DISK,format=$FMT,if=ide,index=0"
 # never enumerated in testing, one on port 2 was.  The stock USB stack does
 # not drive QEMU's usb-tablet, so the absolute pointer stays
 # virtio-tablet-pci (QEMUTablet).
-[ "$PATCHED" = 1 ] && set -- "$@" -usb -device usb-kbd,port=2
+# (mac99,via=pmu creates its own USB keyboard and mouse; mac99,usb=off has ADB)
+[ "$PATCHED" = 1 ] && [ -z "$MAC99" ] && set -- "$@" -usb -device usb-kbd,port=2
 set -- "$@" -device virtio-tablet-pci -nic none
 if [ "$NET" = 1 ]; then
     set -- "$@" -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$((PB+23))-:23,hostfwd=tcp:127.0.0.1:$((PB+21))-:21"
@@ -154,6 +172,12 @@ if [ -n "$AUDIO" ]; then
     set -- "$@" -device ES1370,audiodev=snd0
 fi
 set -- "$@" -prom-env 'boot-device=hd:6,\\:tbxi' -prom-env "boot-args=$BOOTARGS"
+# mac99 with Cuda: give /nvram a 12-byte "reg" before the OS starts, so the
+# kernel leaves /dev/nvram unconfigured instead of faulting (KERNEL-PATCHES.md, "mac99")
+if [ "$MAC99" = cuda ]; then
+    set -- "$@" -prom-env 'use-nvramrc?=true' \
+        -prom-env 'nvramrc=" /nvram@fff04000" find-device h# fff04000 encode-int h# 4000 encode-int encode+ 0 encode-int encode+ " reg" property device-end'
+fi
 case "$DISP" in vnc=*) set -- "$@" -vnc "${DISP#vnc=}";; *) set -- "$@" -display "$DISP";; esac
 # shellcheck disable=SC2086
 [ -n "$EXTRA" ] && set -- "$@" $EXTRA
