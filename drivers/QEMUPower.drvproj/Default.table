@@ -2,7 +2,7 @@
 "Family" = "Other";
 "Location" = "";
 "Instance" = "0";
-"Version" = "1.0";
+"Version" = "1.1";
 "Driver Name" = "QEMUPower";
 "Class Names" = "QEMUPower";
 "Server Name" = "QEMUPower";
@@ -11,3 +11,4 @@
 "Power Off" = "Kernel";
 "Probe Only" = "No";
 "Debug Level" = "1";
+"PMU" = "Yes";

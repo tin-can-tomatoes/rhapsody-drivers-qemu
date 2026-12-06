@@ -23,7 +23,7 @@ ships with QEMU itself.
 |---|---|---|---|---|---|
 | Machine | `-M g3beige` (Heathrow) | kernel's Gossamer support | Stock | **Works** | The only machine type that boots the stock kernel to the desktop. |
 | Machine | `-M mac99` (New World) | kernel's Sawtooth support | Stock | **GAP** with the stock kernel | With USB and PMU: interrupt storm, hangs early. With `usb=off`: second ATA channel loses interrupts, then `nvram` faults in start-up. Both: the Floppy driver panics the kernel. |
-| **Machine** | `-M mac99` (New World), `via=pmu` or `usb=off` | kernel's Sawtooth support + `timebase-of`, `mpic-sources`, `mpic-mask-unknown`, `pmu-gpio1-off` patches; Floppy driver line commented out | **This repository** + Stock | **NEW** (needs the kernel patches) | Login window and Workspace desktop with both variants; IDE on both channels, NDRV display, USB keyboard (PMU) or ADB (Cuda), tulip interrupt-driven, `halt`. `reboot` restarts only with Cuda (QEMUPower); with PMU quit and relaunch QEMU. One CPU only. See [KERNEL-PATCHES.md](KERNEL-PATCHES.md), "mac99". |
+| **Machine** | `-M mac99` (New World), `via=pmu` or `usb=off` | kernel's Sawtooth support + `timebase-of`, `mpic-sources`, `mpic-mask-unknown`, `pmu-gpio1-off` patches; Floppy driver line commented out | **This repository** + Stock | **NEW** (needs the kernel patches) | Login window and Workspace desktop with both variants; IDE on both channels, NDRV display, USB keyboard (PMU) or ADB (Cuda), tulip interrupt-driven, `halt`, and `reboot` with QEMUPower (Cuda and PMU). One CPU only. See [KERNEL-PATCHES.md](KERNEL-PATCHES.md), "mac99". |
 | CPU | `g3`, `7400`, `750cx`, `7447` | kernel | Stock | **Works** | One CPU only; `g3beige` refuses `-smp`. |
 | Timebase and guest clock speed | (QEMU timing) | kernel's speed measurement | Stock | **Limited** | Correct only with `-icount shift=auto`. Without it the stock kernel hangs at boot; a clock-patched kernel boots but runs guest time about 2.6 times fast. |
 | Timebase and guest clock speed, no icount | (QEMU timing) | kernel, `timebase-of` patch | **This repository** | **NEW** (needs the kernel patch) | The kernel takes the timebase from Open Firmware (16.6 MHz): `sleep 60` correct, guest clock 1219 s against host 1220 s over 20 minutes (1 s resolution), full emulation speed. See [KERNEL-PATCHES.md](KERNEL-PATCHES.md). |
@@ -52,7 +52,7 @@ ships with QEMU itself.
 | **Idle guest CPU use** | (virtual CPU halt) | **QEMUIdle** | **This repository** | **NEW** | Idle host CPU falls from 100 % of a core to 2–18 %. One inconclusive keyboard auto-repeat observation; see the README. |
 | Real-time clock | Cuda RTC | kernel, `rtc-trust` patch | **This repository** | **NEW** (needs the kernel patch) | Stock: "preposterous time in Real Time Clock" whenever the disk was last written more than 90 days from QEMU's clock; the date is then taken from the disk (and written back into QEMU's clock). With `rtc-trust` the kernel keeps QEMU's clock: guest UTC within about 2 s of the host's. See [KERNEL-PATCHES.md](KERNEL-PATCHES.md). |
 | Power off | Cuda; PMU on mac99 | kernel | Stock | **Works** | `halt` ends QEMU 23–27 s after the command (Cuda POWERDOWN; on mac99 with `via=pmu`, PMU SHUTDOWN, about 23 s). |
-| Restart | Cuda | **QEMUPower** | **This repository** | **NEW** | Stock: `reboot` (and QMP `system_reset`) leaves the CPU dead in the firmware, because QEMU's CPU reset keeps the kernel's BAT registers. QEMUPower clears them before the reset: 15 of 15 restarts came back. |
+| Restart | Cuda; PMU on mac99 | **QEMUPower** | **This repository** | **NEW** | Stock: `reboot` (and QMP `system_reset`) leaves the CPU dead in the firmware, because QEMU's CPU reset keeps the kernel's BAT registers. QEMUPower clears them before the reset: on g3beige 15 of 15 restarts came back with 1.0 and 6 of 6 with 1.1; on mac99 4 of 4 with Cuda and 6 of 6 with the PMU (1.1). |
 | Paravirtual disk | `virtio-blk-pci`, `virtio-scsi-pci` | none | — | **GAP** (low priority) | Not written. Disk speed was not a bottleneck, and a loadable driver could not hold the boot volume. [VIRTIO-NOTES.md](VIRTIO-NOTES.md) describes what it would take. |
 | Other PCI SCSI | e.g. `lsi53c895a` | built-in Symbios driver | Stock | *Untested* | Expected to be stopped by the PCI interrupt problem with the stock kernel; not tried with the kernel patch. |
 | Serial ports | ESCC | PPCSerialPort | Stock | *Untested* | |
@@ -88,9 +88,8 @@ still are.
 2. **Absolute USB pointer.** QEMU's `usb-tablet` is not driven even with the
    kernel patch; QEMUTablet over virtio covers this.
 3. **mac99 gaps.** With the mac99 kernel patches the New World machine
-   boots to the desktop, but `reboot` with the PMU does not restart (quit
-   and relaunch QEMU), the `sungem` NIC stalls, and booting an installer
-   disc as a CD is still out of reach.
+   boots to the desktop, but the `sungem` NIC stalls, and booting an
+   installer disc as a CD is still out of reach.
 4. **Scrolling.** Not possible as real events; only a key mapping could
    approximate it.
 5. **Paravirtual disk.** Useful only for secondary volumes.
