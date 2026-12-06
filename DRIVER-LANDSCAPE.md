@@ -47,7 +47,7 @@ ships with QEMU itself.
 | USB storage, audio, hubs | `usb-storage`, `usb-audio`, … | built-in USB stack | Stock | *Untested* | Not tried, with or without the kernel patch. |
 | Sound | none on `g3beige` | PPCAwacs, Burgundy | Stock | **GAP** | The machine has no sound device the stock drivers know. QEMU offers PCI `ES1370`, `AC97`, HDA and `virtio-sound-pci`; there is no driver for any of them. |
 | **Idle guest CPU use** | (virtual CPU halt) | **QEMUIdle** | **This repository** | **NEW** | Idle host CPU falls from 100 % of a core to 2–18 %. One inconclusive keyboard auto-repeat observation; see the README. |
-| Real-time clock | Cuda RTC | kernel | Stock | **GAP** | "Preposterous time in Real Time Clock" at every boot; the date is taken from the root file system instead. Set the date after boot, by hand or over the network. QEMU answers the kernel's time request correctly (traced); the kernel reads it asynchronously and its boot-time check still sees a time before 1971. Not patched. |
+| Real-time clock | Cuda RTC | kernel, `rtc-trust` patch | **This repository** | **NEW** (needs the kernel patch) | Stock: "preposterous time in Real Time Clock" whenever the disk was last written more than 90 days from QEMU's clock; the date is then taken from the disk (and written back into QEMU's clock). With `rtc-trust` the kernel keeps QEMU's clock: guest UTC within about 2 s of the host's. See [KERNEL-PATCHES.md](KERNEL-PATCHES.md). |
 | Power off | Cuda | kernel | Stock | **GAP** | `halt` stops the system but QEMU keeps running; close it by hand. `reboot` works. Cause (disassembly): the power-off path sends PMU commands and only when a PMU driver exists; g3beige has a Cuda, so nothing is sent. Not patched. |
 | Paravirtual disk | `virtio-blk-pci`, `virtio-scsi-pci` | none | — | **GAP** (low priority) | Not written. Disk speed was not a bottleneck, and a loadable driver could not hold the boot volume. [VIRTIO-NOTES.md](VIRTIO-NOTES.md) describes what it would take. |
 | Other PCI SCSI | e.g. `lsi53c895a` | built-in Symbios driver | Stock | *Untested* | Expected to be stopped by the PCI interrupt problem with the stock kernel; not tried with the kernel patch. |
@@ -62,7 +62,7 @@ ships with QEMU itself.
 | **QEMUTablet** | relative ADB mouse with pointer grab | the guest pointer follows the host pointer |
 | **QEMUVirtioNet** | no usable network at all | working network under user-mode networking |
 | **QEMUIdle** | an idle loop that spins | an idle guest no longer uses a whole host core |
-| **`tools/rhap-qemu-kernel.py`** (`heathrow-levels`, `timebase-of`) | lost PCI interrupts; `-icount` for correct time | optional kernel patches for QEMU images: stock DEC network driver on `tulip`, stock USB keyboard and mouse, correct time at full speed. Applied from the host, dry run by default, undo restores the image byte for byte. |
+| **`tools/rhap-qemu-kernel.py`** (`heathrow-levels`, `timebase-of`, `rtc-trust`) | lost PCI interrupts; `-icount` for correct time; a wrong date at boot | optional kernel patches for QEMU images: stock DEC network driver on `tulip`, stock USB keyboard and mouse, correct time at full speed, the host's date at boot. Applied from the host, dry run by default, undo restores the image byte for byte. |
 | **`guest/install-dec21143.sh`** | a DEC table that omits QEMU's 21143 ID | lets the stock DEC21x4 driver bind to `tulip` (used with the kernel patch) |
 
 The display improvement comes from QEMU's own `qemu_vga.ndrv`, not from a
@@ -78,9 +78,9 @@ still are.
 1. **Sound.** Nothing at all. A polled driver for `ES1370` or
    `virtio-sound-pci` would follow the same pattern as the drivers here (or,
    with the kernel patch, could use interrupts).
-2. **Real-time clock.** The date is wrong at every boot until set. QEMU's
-   answer is correct; the kernel's boot-time check runs into an ordering
-   problem with the asynchronous Cuda reply that was not pinned down.
+2. **Real-time clock on the stock kernel.** Without the `rtc-trust` patch
+   the date is wrong at boot whenever the disk image is more than 90 days
+   old; a loadable driver cannot repair this (see KERNEL-PATCHES.md).
 3. **Power off.** `halt` does not end the QEMU process: the kernel's
    power-off path only talks to a PMU, and g3beige has a Cuda. A fix needs
    new code that sends the Cuda power-down command.

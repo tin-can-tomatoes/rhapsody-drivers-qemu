@@ -1,12 +1,13 @@
 # Kernel patches for running Rhapsody 5.6 (Mac OS X Server 1.2v3) under QEMU
 
-Two small binary patches let the stock 1.2v3 kernel (kernel-190.1,
+Three small binary patches let the stock 1.2v3 kernel (kernel-190.1,
 `/mach_kernel`, 2,983,828 bytes) run well as a QEMU `g3beige` guest:
 
 | Patch | Fixes | Words |
 |---|---|---|
 | `heathrow-levels` | PCI device interrupts. QEMU's Heathrow interrupt controller model reports level-triggered (PCI) interrupts in a register this kernel never reads; the result is an interrupt storm or a hang. With the patch, interrupt-driven PCI devices work, including the stock DEC 21x4 Ethernet driver on QEMU's `tulip` NIC and the stock USB stack on QEMU's OHCI controller. | 12 |
 | `timebase-of` | Guest time without `-icount`. The kernel takes the timebase rate from the Open Firmware device tree instead of a speed test that goes wrong under emulation. The guest gets correct time at full emulation speed, with no `-icount` and no "clock" patch. | 11 |
+| `rtc-trust` | The date at boot. The kernel keeps the clock QEMU's Cuda reports (the host's) instead of replacing it with the root file system's last-write time when the two differ by more than 90 days, and no longer writes that wrong date back into QEMU's clock. Independent of the other two; works with or without `-icount`. | 2 |
 
 `tools/rhap-qemu-kernel.py` applies and removes them on a raw disk image
 from the host. It is Python 3, standard library only.
@@ -121,6 +122,9 @@ as well).
 and `virtio-tablet-pci` with QEMUTablet; see README.md. PCI interrupts must not be enabled there:
 `tulip` hangs the guest and USB devices stay unaddressed.
 
+`rtc-trust` needs no QEMU option and does not depend on the other two
+patches, so it suits either layout.
+
 ## The tool
 
     tools/rhap-qemu-kernel.py IMAGE status
@@ -155,9 +159,10 @@ and `virtio-tablet-pci` with QEMUTablet; see README.md. PCI interrupts must not 
 - **No site overlap.** The MDD tool's sites are clock (5 words), 1080p mode
   table (2) and early NVRAM (1). They are listed in the tool, which checks
   at start-up that no site of its own collides with them.
-- **Both sets on one kernel** work as a kernel: clock + 1080p + NVRAM + both
-  of these booted to the single-user prompt (the MDD patches are for real
-  hardware and do nothing useful under QEMU; this only shows they coexist).
+- **Both sets on one kernel** work as a kernel: clock + 1080p + NVRAM +
+  `heathrow-levels` + `timebase-of` booted to the single-user prompt (the
+  MDD patches are for real hardware and do nothing useful under QEMU; this
+  only shows they coexist). `rtc-trust` was not part of that test.
 - **Order matters for the other tool.** The MDD tool identifies the kernel
   by an MD5 of the whole file with only its own sites masked. With these
   patches applied it reports its patches as "unrecognised" and will not
@@ -172,8 +177,9 @@ All addresses are virtual addresses (VA) in the kernel. `__TEXT` has vmaddr
 0x5000 and file offset 0, so **file offset = VA − 0x5000**.
 
 ### Code cave
-Both patches put words into the first 17 words of `_test_bcopy` (VA
-0x13f7f0–0x13f833). It is a memory-copy self-test.
+`heathrow-levels` and `timebase-of` put words into the first 17 words of
+`_test_bcopy` (VA 0x13f7f0–0x13f833). It is a memory-copy self-test.
+(`rtc-trust` changes two words in place and uses no cave.)
 
 Proof that it is unused, from a scan of the kernel binary:
 - no `b`/`bl`/`bc` anywhere in `__text` targets `_test_bcopy`;
@@ -314,23 +320,39 @@ CPU node, and on real Macs the timebase is bus/4 by design. The patch
 should therefore give the same result as a correct measurement. It was not
 tested on real hardware. **Intended for QEMU images only.**
 
+### rtc-trust
+- **Problem.** `_inittodr` (VA 0xb5668) is called while the root file
+  system is mounted, with the file system's last-write time. The kernel
+  clock has already been set from the Cuda (`set_boot_time`, at the
+  AppleCuda probe). If the two differ by more than 2 days the code tests
+  "clock after 1971" (unsigned) and then calls a difference over 90 days
+  "preposterous": it sets the time from the file system (`setthetime`),
+  which also sends SET_TIME to the Cuda. QEMU's Cuda honours SET_TIME, so
+  QEMU keeps the wrong date until it exits, and a warm restart reads it
+  back. Disk images are routinely older than 90 days. (Earlier versions of
+  this file guessed at an ordering problem with the Cuda reply; the reply
+  arrives in time and is right.)
+- **Patch (2 words).** At 0xb5714 `cmplw cr1,r0,r9` becomes `cmpw` (a
+  clock before 1970, which is what a Mac clock reset to 1904 reads as,
+  still falls back to the file system with "clock not set properly"), and
+  at 0xb5718 the branch to the 90-day test goes to the function's normal
+  exit at 0xb579c instead: a clock after 1971 is kept, without a message.
+- **Time zone.** The kernel converts the Cuda's Mac-epoch seconds with the
+  GMT offset stored in XPRAM 0xEC; under QEMU that reads as 0 and the
+  Cuda gives UTC (QEMU's default `-rtc base=utc`), so the guest's UTC is
+  the host's UTC. With `-rtc base=localtime` the guest would be off by the
+  host's offset.
+- **Measured** (stale images: file system time set a year before the
+  host's date): stock kernel, 3 cold boots: "preposterous" and the date a
+  year behind every time, also after a warm restart. With `rtc-trust`,
+  rig A and rig B, 3 cold boots each plus a warm restart each: guest
+  `date -u` within -2.5…+0.9 s of the host (1 s resolution), no warning,
+  no SET_TIME in QEMU's trace. Undo restored the image byte for byte.
+- **On real hardware** it was not tried. A Mac with a working clock
+  battery would only lose the 90-day check; one with a dead battery reads
+  a pre-1970 time and keeps the stock behaviour (inferred).
+
 ## Investigated, no patch
-- **"preposterous time in Real Time Clock" at boot.**
-  - QEMU's trace shows the kernel's Cuda code sending GET_TIME once per boot
-    and QEMU answering in the correct format: `[1, 0, 3, t3..t0]`, Mac epoch
-    time based on the host clock. Then SET_TIME follows.
-  - The RTC is read asynchronously: `get_unix_time_of_day` is called from
-    `set_boot_time`, which is invoked from the Cuda driver's input and
-    autopoll handlers. It converts Mac epoch to Unix and subtracts the time
-    zone from XPRAM 0xEC.
-  - `inittodr` evidently sees a time below 1971 (its threshold), takes the
-    file system's time, and later writes that back to the RTC with
-    SET_TIME.
-  - The likely cause is the order between `inittodr` and the asynchronous
-    Cuda reply, or what `cuda_time_of_day` returns before the driver object
-    exists: it returns the bare Mac epoch offset, which converts to Unix
-    time 0. This was not pinned down within the time box, so there is no
-    patch.
 - **`halt` does not end QEMU.**
   - `halt_cpu` and `system_power_down` call `cuda_restart(1)`. Despite the
     name, it sends PMU commands (0x7E "shutdown" with its 4-byte signature;
@@ -342,16 +364,19 @@ tested on real hardware. **Intended for QEMU images only.**
     Not done. `reboot` works.
 
 ## Not verified
-- Real hardware, for either patch.
+- Real hardware, for any of the patches.
 - `-M mac99`: its OpenPIC path is a different handler and is not changed
   by `heathrow-levels`.
 - USB storage, hubs and audio devices.
 - Interactive QEMU windows (all input here went through QMP).
 - Long runs beyond the 20-minute soak.
 - The clean post-install image was checked with `heathrow-levels` alone
-  (tulip, BOOTP, ping at icount auto), with both patches (time with and
-  without icount), and with `timebase-of` alone (boot). USB input and the
+  (tulip, BOOTP, ping at icount auto), with `heathrow-levels` and
+  `timebase-of` together (time with and without icount), and with `timebase-of` alone (boot). USB input and the
   soak ran only on the image with local changes.
+- `rtc-trust` was tested on the two development images only, not on the
+  clean post-install image, and not with `-rtc base=localtime` or other
+  `-rtc` settings.
 
 ## What interrupts would give the polled drivers
 These drivers were not changed. With `heathrow-levels`:
