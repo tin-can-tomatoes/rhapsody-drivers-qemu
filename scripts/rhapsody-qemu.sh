@@ -32,10 +32,10 @@
 #                     mpic-sources, mpic-mask-unknown and (pmu) pmu-gpio1-off,
 #                     and the Floppy driver line commented out (README.md,
 #                     "Three ways to run it").  pmu (default): PMU and QEMU's
-#                     USB keyboard and mouse, like the real machines; "reboot"
-#                     does not restart.  cuda: Cuda with ADB keyboard and
-#                     mouse, plus an Open Firmware nvramrc that keeps
-#                     /dev/nvram from faulting; "reboot" works with QEMUPower.
+#                     USB keyboard and mouse, like the real machines.  cuda:
+#                     Cuda with ADB keyboard and mouse, plus an Open Firmware
+#                     nvramrc that keeps /dev/nvram from faulting.  "reboot"
+#                     restarts with QEMUPower 1.1 on both.
 #                     No -icount; tulip NIC as with --patched-kernel
 #   --print           print the QEMU command line instead of running it
 #

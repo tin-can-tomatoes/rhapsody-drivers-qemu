@@ -1,37 +1,51 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * QEMUPower.m - make "reboot" restart a Rhapsody 5.6 (Mac OS X Server
- * 1.2v3) guest under QEMU's g3beige machine.
+ * 1.2v3) guest under QEMU: g3beige and mac99 with Cuda, and mac99 with PMU.
  *
  * Copyright (c) 2026 tomatoes
  *
- * The problem.  On a Cuda machine the kernel's restart path ends in
- * cuda_restart(0) -> [AppleCuda sendMiscCommand:0xD0 ...], which AppleCuda
- * turns into the Cuda command RESET_SYSTEM (0x11).  QEMU honours it and
- * resets the machine, but QEMU 8.2's PowerPC CPU reset leaves the BAT
- * registers as the guest left them, and OpenBIOS never writes BATs.  The
- * kernel's BATs then redirect part of OpenBIOS's address space and OpenBIOS
- * dies a few instructions after the reset (the CPU ends up looping at
- * 0x4).  Power-off (halt) already works: the same method with 0x7E becomes
- * Cuda POWERDOWN (0x0A), and QEMU exits.
+ * The problem.  The kernel's restart path ends in cuda_restart(0), which
+ * sends the PMU-style command 0xD0 to the kernel's power controller object.
+ * On a Cuda machine that is AppleCuda, which turns it into the Cuda command
+ * RESET_SYSTEM (0x11); on mac99 with via=pmu it is ApplePMU, which sends the
+ * one-byte PMU command 0xD0 (no argument, no reply) through the VIA shift
+ * register.  QEMU honours both and resets the machine, but QEMU 8.2's
+ * PowerPC CPU reset leaves the BAT registers as the guest left them, and
+ * OpenBIOS never writes BATs.  The kernel's BATs then redirect part of
+ * OpenBIOS's address space and OpenBIOS dies a few instructions after the
+ * reset (the CPU ends up looping at 0x4).  Power-off (halt) already works.
  *
- * What this module does.  It replaces the implementation of AppleCuda's
- * -sendMiscCommand::::::: through the Objective-C runtime (the original is
- * kept and called for everything else).  For the restart command it sends
- * RESET_SYSTEM itself: with interrupts off it switches to real mode, runs
- * a small routine copied into a wired page that clears all eight BAT
- * registers and then sends the two-byte Cuda packet by polling the VIA,
- * and waits there for QEMU to reset.  Optionally ("Power Off" = "Direct")
- * the same route is used for power-off.
+ * What this module does.
+ *  - Cuda: it replaces the implementation of AppleCuda's
+ *    -sendMiscCommand::::::: through the Objective-C runtime (the original
+ *    is kept and called for everything else).  For the restart command it
+ *    sends RESET_SYSTEM itself: with interrupts off it switches to real
+ *    mode, runs a small routine copied into a wired page that clears all
+ *    eight BAT registers and then sends the two-byte Cuda packet by polling
+ *    the VIA, and waits there for QEMU to reset.  Optionally ("Power Off" =
+ *    "Direct") the same route is used for power-off.
+ *  - PMU (version 1.1): it replaces ApplePMU's -StartPMUTransmission:, the
+ *    method that puts the first byte of a request into the shift register
+ *    and asserts TREQ.  The driver calls it only when no transfer is in
+ *    progress, so the PMU is idle at that point.  For a request whose
+ *    command is 0xD0 it does the same three register writes as the
+ *    original (ACR to shift out, SR = 0xD0, TREQ low), but from a real-mode
+ *    routine that first clears the BATs; QEMU's PMU acts on the command as
+ *    soon as TREQ goes low.  The routine then completes the handshake
+ *    (waits for TACK, releases TREQ) and waits for the reset.  Every other
+ *    request goes to the original.
  *
  * Safety: it engages only when the firmware is OpenBIOS (i.e. QEMU), unless
- * "Require OpenBIOS" = "No", only on the kernel whose Cuda code it checked
- * (kernel-190.1), and only when AppleCuda is the kernel's power controller.
- * "Probe Only" = "Yes" does every check and changes nothing.
+ * "Require OpenBIOS" = "No", only on the kernel whose Cuda and PMU code it
+ * checked (kernel-190.1), and only when AppleCuda or ApplePMU is the
+ * kernel's power controller and its method, instance variables and VIA look
+ * as expected.  "Probe Only" = "Yes" does every check and changes nothing;
+ * "PMU" = "No" keeps the module off ApplePMU machines (as version 1.0).
  *
- * It also logs, once at load, the Cuda clock against the kernel clock and
- * whether the kernel carries the rtc-trust patch (see the README; the boot
- * clock itself cannot be repaired from a module).
+ * It also logs, once at load, the kernel's RTC reading against the kernel
+ * clock and whether the kernel carries the rtc-trust patch (see the README;
+ * the boot clock itself cannot be repaired from a module).
  */
 
 #import <driverkit/IODevice.h>
@@ -42,7 +56,7 @@
 #import <objc/objc-runtime.h>
 
 #define QPP "QEMUPower: "
-#define QP_VERSION "1.0"
+#define QP_VERSION "1.1"
 
 /* device tree access (kernel) */
 typedef struct OpaqueDTEntry *DTEntry;
@@ -93,6 +107,17 @@ extern char *strstr(const char *s, const char *find);
 #define KCMD_SHUTDOWN 126       /* 0x7E */
 #define KCMD_RESTART  208       /* 0xD0 */
 
+/* PMU VIA, port B (both lines active low): TREQ is driven by the host,
+ * TACK by the PMU.  The PMU's reset command is 0xD0, the same number the
+ * kernel uses, with no argument bytes and no reply. */
+#define PMU_TREQ 0x10
+#define PMU_TACK 0x08
+#define PMU_CMD_RESET 0xD0
+
+#define MODE_NONE 0
+#define MODE_CUDA 1
+#define MODE_PMU  2
+
 @interface QEMUPower : IODevice
 + (IODeviceStyle)deviceStyle;
 + (BOOL)probe:(IODeviceDescription *)deviceDescription;
@@ -117,6 +142,43 @@ static const struct { unsigned addr, insn; } kCheck[] = {
     { 0x1522fc, 0x3D20002D },   /* lis r9,45 */
     { 0x152300, 0x806919B8 },   /* lwz r3,6584(r9)  power controller */
 };
+/*
+ * kernel-190.1 ApplePMU words the PMU path relies on (checked at probe
+ * time, only when the power controller is an ApplePMU):
+ *   -StartPMUTransmission: at 0x157a10 takes the request in r5, reads its
+ *   command byte from offset 11 and, in interrupt mode (ivar 344 = 0),
+ *   sets ACR |= 0x1C through ivar 300, stores the command into SR through
+ *   ivar 296 and clears the TREQ bit (ivar 316) in port B (ivar 312);
+ *   -initFromDeviceDescription: sets the TREQ / TACK masks to 0x10 / 0x08;
+ *   the command length tables give 0xD0 no argument and no reply bytes.
+ */
+#define K_PMU_START_IMP 0x157a10
+static const struct { unsigned addr, insn; } kCheckPMU[] = {
+    { 0x157a2c, 0x7C7F1B78 },   /* mr    r31,r3 */
+    { 0x157a30, 0x801F0158 },   /* lwz   r0,344(r31) */
+    { 0x157a38, 0x7CBD2B78 },   /* mr    r29,r5 */
+    { 0x157a44, 0x881D000B },   /* lbz   r0,11(r29)  command byte */
+    { 0x157ae4, 0x813F012C },   /* lwz   r9,300(r31) ACR */
+    { 0x157aec, 0x6000001C },   /* ori   r0,r0,28 */
+    { 0x157af4, 0x813F0128 },   /* lwz   r9,296(r31) SR */
+    { 0x157b00, 0x817F0138 },   /* lwz   r11,312(r31) port B */
+    { 0x157b04, 0x881F013C },   /* lbz   r0,316(r31) TREQ mask */
+    { 0x157b0c, 0x7D200078 },   /* andc  r0,r9,r0 */
+    { 0x15687c, 0x38000010 },   /* init: li r0,16 */
+    { 0x156880, 0x981E013C },   /* init: stb r0,316(r30) */
+    { 0x156884, 0x38000008 },   /* init: li r0,8 */
+    { 0x156888, 0x981E013D },   /* init: stb r0,317(r30) */
+};
+#define K_PMU_LEN_ARGS  0x26fa5c   /* per-command argument count table */
+#define K_PMU_LEN_REPLY 0x26fb5c   /* per-command reply count table */
+/* ApplePMU instance variables (byte offsets) */
+#define PMU_IV_SR    296
+#define PMU_IV_ACR   300
+#define PMU_IV_B     312
+#define PMU_IV_TREQ  316
+#define PMU_IV_TACK  317
+#define PMU_IV_IMODE 344
+
 #define K_RTC_SITE   0xb5718
 #define K_RTC_STOCK  0x41850010 /* bt cr1.gt,0xb5728 */
 #define K_RTC_TRUST  0x41850084 /* bt cr1.gt,0xb579c */
@@ -239,25 +301,115 @@ asm(
 );
 extern char qp_rm_start[], qp_rm_end[];
 
+/*
+ * The real-mode routine for the PMU, entered the same way and with the
+ * same three parameter words (VIA physical address, PMU command, clear the
+ * BATs if not 0).  It is entered in place of ApplePMU's own start of a
+ * transmission, when the PMU is idle, and sends the one-byte command:
+ *   - clear the BATs (unless word 3 is 0);
+ *   - ACR |= 0x1C (shift register out), SR = cmd, TREQ low: the PMU takes
+ *     the byte; a command without argument bytes is carried out now;
+ *   - wait for TACK low (bounded), release TREQ, wait for TACK high
+ *     (bounded), as the end of a byte transfer;
+ *   - spin until QEMU resets.
+ */
+asm(
+"	.text\n"
+"	.align 2\n"
+"	.globl _qp_pm_start\n"
+"_qp_pm_start:\n"
+"	b	Lpm_code\n"
+"	.long	0\n"                    /* +4: VIA physical address */
+"	.long	0\n"                    /* +8: PMU command */
+"	.long	0\n"                    /* +12: clear the BATs if not 0 */
+"Lpm_code:\n"
+"	bl	Lpm_here\n"
+"Lpm_here:\n"
+"	mflr	r5\n"                   /* r5 = start + 20 */
+"	lwz	r3,-16(r5)\n"
+"	lwz	r4,-12(r5)\n"
+"	lwz	r6,-8(r5)\n"
+"	cmpwi	r6,0\n"
+"	beq	Lpm_nobat\n"
+"	li	r0,0\n"
+"	mtspr	528,r0\n"
+"	mtspr	529,r0\n"
+"	mtspr	530,r0\n"
+"	mtspr	531,r0\n"
+"	mtspr	532,r0\n"
+"	mtspr	533,r0\n"
+"	mtspr	534,r0\n"
+"	mtspr	535,r0\n"
+"	mtspr	536,r0\n"
+"	mtspr	537,r0\n"
+"	mtspr	538,r0\n"
+"	mtspr	539,r0\n"
+"	mtspr	540,r0\n"
+"	mtspr	541,r0\n"
+"	mtspr	542,r0\n"
+"	mtspr	543,r0\n"
+"	isync\n"
+"Lpm_nobat:\n"
+"	lbz	r6,0x1600(r3)\n"
+"	ori	r6,r6,0x1C\n"
+"	stb	r6,0x1600(r3)\n"
+"	eieio\n"
+"	stb	r4,0x1400(r3)\n"
+"	eieio\n"
+"	lbz	r6,0(r3)\n"
+"	andi.	r6,r6,0xEF\n"
+"	stb	r6,0(r3)\n"
+"	eieio\n"
+"	lis	r7,4\n"
+"	mtctr	r7\n"
+"Lpm_w1:\n"
+"	lbz	r8,0(r3)\n"
+"	andi.	r8,r8,0x08\n"
+"	beq	Lpm_s1\n"
+"	bdnz	Lpm_w1\n"
+"Lpm_s1:\n"
+"	lbz	r6,0(r3)\n"
+"	ori	r6,r6,0x10\n"
+"	stb	r6,0(r3)\n"
+"	eieio\n"
+"	lis	r7,4\n"
+"	mtctr	r7\n"
+"Lpm_w2:\n"
+"	lbz	r8,0(r3)\n"
+"	andi.	r8,r8,0x08\n"
+"	bne	Lpm_spin\n"
+"	bdnz	Lpm_w2\n"
+"Lpm_spin:\n"
+"	b	Lpm_spin\n"
+"	.globl _qp_pm_end\n"
+"_qp_pm_end:\n"
+);
+extern char qp_pm_start[], qp_pm_end[];
+
 typedef id (*SendMiscIMP)(id, SEL, int, int, void *, void *, int, int, void *);
+typedef id (*StartPMUIMP)(id, SEL, void *);
 
 static int qpStarted = 0;
+static int qpMode = MODE_NONE;
+static id qpPMU = 0;                    /* the ApplePMU instance (PMU mode) */
+static StartPMUIMP qpOrigStartPMU = 0;
 static int qpDebug = 1;
 static int qpTakeRestart = 1;
 static int qpTakePowerOff = 0;
 static int qpClearBATs = 1;           /* "Clear BATs" = "No" only to show why it is needed */
-static unsigned int qpViaPA = 0;        /* physical address of the Cuda VIA */
+static unsigned int qpViaPA = 0;        /* physical address of the Cuda or PMU VIA */
 static unsigned int qpRoutineVA = 0, qpRoutinePA = 0, qpRoutineLen = 0;
 static SendMiscIMP qpOrigSendMisc = 0;
 
-/* Leave the kernel for good: real mode, BATs cleared, Cuda command sent. */
-static void qp_direct(int cudaCmd)
+/* Leave the kernel for good: real mode, BATs cleared, Cuda or PMU command
+ * sent by the routine prepared at probe time. */
+static void qp_direct(int cmd)
 {
     unsigned int msr;
     unsigned int *params = (unsigned int *)(qpRoutineVA + 4);
 
     params[0] = qpViaPA;
-    params[1] = (unsigned int)cudaCmd;
+    params[1] = (unsigned int)cmd;
     params[2] = (unsigned int)qpClearBATs;
     __asm__ __volatile__("dcbst 0,%0\n\tsync" : : "r"(params) : "memory");
     __asm__ __volatile__("mfmsr %0" : "=r"(msr));
@@ -297,6 +449,23 @@ static id qp_sendMisc(id self, SEL _cmd, int cmd, int len, void *data,
         qp_direct(CUDA_CMD_POWERDOWN);
     }
     return qpOrigSendMisc(self, _cmd, cmd, len, data, reply, a5, a6, callback);
+}
+
+/* Replacement for -[ApplePMU StartPMUTransmission:] */
+static id qp_startPMU(id self, SEL _cmd, void *req)
+{
+    unsigned int msr;
+
+    if (qpTakeRestart && self == qpPMU && req != 0 &&
+        ((unsigned char *)req)[11] == KCMD_RESTART) {
+        __asm__ __volatile__("mfmsr %0" : "=r"(msr));
+        if (msr & 0x8000) {
+            IOLog(QPP "restart: clearing the BATs and sending PMU 0xD0 directly\n");
+            IODelay(200000);    /* let the console catch up */
+        }
+        qp_direct(PMU_CMD_RESET);
+    }
+    return qpOrigStartPMU(self, _cmd, req);
 }
 
 static const char *table_str(IOConfigTable *t, const char *key)
@@ -364,51 +533,54 @@ static int firmware_is_openbios(char *model, int max)
 }
 
 /*
- * Find the Cuda's VIA: the "via-cuda" node's "reg" offset added to the
- * first 32-bit memory entry of its parent's "assigned-addresses" (the
+ * Find a VIA ("via-cuda" or "via-pmu"): the node's "reg" offset added to
+ * the first 32-bit memory entry of its parent's "assigned-addresses" (the
  * mac-io cell's BAR).
  */
-static int find_via(DTEntry e, DTEntry parent, int depth, unsigned int *pa)
+static int find_via(DTEntry e, DTEntry parent, int depth, const char *want, unsigned int *pa)
 {
     DTEntryIterator it; DTEntry c; int r = 0;
 
-    if (parent && name_is(e, "via-cuda")) {
+    if (parent && name_is(e, want)) {
         unsigned int *reg, *aa;
         int rsz, asz, i;
         if (DTGetProperty(e, "reg", (void **)&reg, &rsz) != kDTSuccess || rsz < 8) {
-            IOLog(QPP "via-cuda has no usable \"reg\"\n");
+            IOLog(QPP "%s has no usable \"reg\"\n", want);
             return -1;
         }
         if (DTGetProperty(parent, "assigned-addresses", (void **)&aa, &asz) != kDTSuccess || asz < 20) {
-            IOLog(QPP "the parent of via-cuda (%s) has no usable \"assigned-addresses\"\n", dtstr(parent, "name"));
+            IOLog(QPP "the parent of %s (%s) has no usable \"assigned-addresses\"\n", want, dtstr(parent, "name"));
             return -1;
         }
         for (i = 0; i + 5 <= asz / 4; i += 5) {
             if (((aa[i] >> 24) & 3) == 2) {             /* 32-bit memory space */
                 if (reg[0] >= aa[i + 4]) {
-                    IOLog(QPP "via-cuda reg %08x lies outside the parent's BAR (size %08x)\n", reg[0], aa[i + 4]);
+                    IOLog(QPP "%s reg %08x lies outside the parent's BAR (size %08x)\n", want, reg[0], aa[i + 4]);
                     return -1;
                 }
                 *pa = aa[i + 2] + reg[0];
                 if (qpDebug >= 2)
-                    IOLog(QPP "via-cuda: parent %s BAR %08x size %08x, reg %08x\n",
-                          dtstr(parent, "name"), aa[i + 2], aa[i + 4], reg[0]);
+                    IOLog(QPP "%s: parent %s BAR %08x size %08x, reg %08x\n",
+                          want, dtstr(parent, "name"), aa[i + 2], aa[i + 4], reg[0]);
                 return 1;
             }
         }
-        IOLog(QPP "the parent of via-cuda has no 32-bit memory BAR\n");
+        IOLog(QPP "the parent of %s has no 32-bit memory BAR\n", want);
         return -1;
     }
     if (depth > 6 || DTCreateEntryIterator(e, &it) != kDTSuccess) return 0;
     while (r == 0 && DTIterateEntries(it, &c) == kDTSuccess && c != 0)
-        r = find_via(c, e, depth + 1, pa);
+        r = find_via(c, e, depth + 1, want, pa);
     DTDisposeEntryIterator(it);
     return r;
 }
 
-/* Read-only look at the VIA through an uncached mapping: port B must have
- * TIP and TACK as outputs and TREQ as input, as the Cuda driver sets it. */
-static int via_looks_right(unsigned int pa, unsigned int *dirb, unsigned int *b)
+/* Read-only look at the VIA through an uncached mapping.  Cuda: port B
+ * must have TIP and TACK as outputs and TREQ as input, as the Cuda driver
+ * sets it.  PMU: TREQ (0x10) must be an output.  (TACK is the PMU's line;
+ * under QEMU the firmware leaves every port-B bit set as output, DIRB 0xFF,
+ * and QEMU's PMU drives TACK itself, so its direction is not checked.) */
+static int via_looks_right(int mode, unsigned int pa, unsigned int *dirb, unsigned int *b)
 {
     unsigned int va = 0, page = pa & ~(page_size - 1);
     volatile unsigned char *via;
@@ -420,12 +592,14 @@ static int via_looks_right(unsigned int pa, unsigned int *dirb, unsigned int *b)
     *dirb = via[VIA_DIRB];
     *b = via[VIA_B];
     /* the mapping is left in place (pmap_map_bd mappings are permanent) */
+    if (mode == MODE_PMU)
+        return (*dirb & PMU_TREQ) == PMU_TREQ;
     return (*dirb & (CUDA_TIP | CUDA_TACK | CUDA_TREQ)) == (CUDA_TIP | CUDA_TACK);
 }
 
-static int prepare_routine(void)
+static int prepare_routine(const char *start, const char *end)
 {
-    unsigned int va = 0, len = (unsigned int)(qp_rm_end - qp_rm_start), i;
+    unsigned int va = 0, len = (unsigned int)(end - start), i;
 
     if (len == 0 || len > 1024 || (len & 3)) {
         IOLog(QPP "real-mode routine has an odd size (%u)\n", len);
@@ -435,7 +609,7 @@ static int prepare_routine(void)
         IOLog(QPP "kmem_alloc_wired failed\n");
         return 0;
     }
-    bcopy(qp_rm_start, (void *)va, len);
+    bcopy(start, (void *)va, len);
     for (i = 0; i < len; i += 32)
         __asm__ __volatile__("dcbst 0,%0" : : "r"(va + i) : "memory");
     __asm__ __volatile__("sync" : : : "memory");
@@ -452,8 +626,9 @@ static int prepare_routine(void)
     return 1;
 }
 
-/* Once, at load: Cuda clock against kernel clock (informational only). */
-static void report_clock(void)
+/* Once, at load: the RTC (Cuda or PMU) against the kernel clock
+ * (informational only). */
+static void report_clock(const char *what)
 {
     struct timeval tv;
     unsigned int rtc;
@@ -461,9 +636,55 @@ static void report_clock(void)
 
     rtc = get_unix_time_of_day();
     microtime(&tv);
-    IOLog(QPP "clock: Cuda (after time zone) %u, kernel %ld, difference %ld s; "
-          "rtc-trust kernel patch: %s\n", rtc, (long)tv.tv_sec, (long)rtc - (long)tv.tv_sec,
+    IOLog(QPP "clock: %s (after time zone) %u, kernel %ld, difference %ld s; "
+          "rtc-trust kernel patch: %s\n", what, rtc, (long)tv.tv_sec, (long)rtc - (long)tv.tv_sec,
           site == K_RTC_TRUST ? "present" : site == K_RTC_STOCK ? "absent" : "unknown kernel");
+}
+
+static int kernel_matches_pmu(void)
+{
+    unsigned i;
+    for (i = 0; i < sizeof(kCheckPMU) / sizeof(kCheckPMU[0]); i++)
+        if (*(volatile unsigned *)kCheckPMU[i].addr != kCheckPMU[i].insn)
+            return 0;
+    /* 0xD0: no argument bytes, no reply bytes, in the kernel's tables */
+    return ((volatile unsigned char *)K_PMU_LEN_ARGS)[PMU_CMD_RESET] == 0 &&
+           ((volatile unsigned char *)K_PMU_LEN_REPLY)[PMU_CMD_RESET] == 0;
+}
+
+/*
+ * The ApplePMU instance must use the register layout the routine assumes:
+ * TREQ / TACK masks 0x10 / 0x08, SR and ACR pointers at port B + 0x1400 /
+ * + 0x1600 (register n at n * 0x200), interrupt mode, and its port-B
+ * pointer must be the device tree's VIA.
+ */
+static int pmu_instance_matches(id pmu, unsigned int viaPA)
+{
+    unsigned char *p = (unsigned char *)pmu;
+    unsigned int bva = *(unsigned int *)(p + PMU_IV_B);
+    unsigned int srva = *(unsigned int *)(p + PMU_IV_SR);
+    unsigned int acrva = *(unsigned int *)(p + PMU_IV_ACR);
+    unsigned int imode = *(unsigned int *)(p + PMU_IV_IMODE);
+    unsigned int bpa;
+
+    if (p[PMU_IV_TREQ] != PMU_TREQ || p[PMU_IV_TACK] != PMU_TACK || bva == 0 ||
+        srva != bva + VIA_SR || acrva != bva + VIA_ACR || imode != 0) {
+        IOLog(QPP "ApplePMU's state is not as expected (TREQ %02x TACK %02x B %08x SR %08x ACR %08x mode %u); declining\n",
+              p[PMU_IV_TREQ], p[PMU_IV_TACK], bva, srva, acrva, imode);
+        return 0;
+    }
+    /* The kernel reaches mac-io through a BAT (virtual = physical), which
+     * kvtophys() does not see (it returns 0); a page-mapped pointer is
+     * translated. */
+    bpa = kvtophys(bva);
+    if (qpDebug >= 2)
+        IOLog(QPP "ApplePMU port B at va %08x (kvtophys %08x)\n", bva, bpa);
+    if (!(bpa == viaPA || (bpa == 0 && bva == viaPA))) {
+        IOLog(QPP "ApplePMU's VIA (va %08x, pa %08x) is not the device tree's via-pmu (%08x); declining\n",
+              bva, bpa, viaPA);
+        return 0;
+    }
+    return 1;
 }
 
 @implementation QEMUPower
@@ -478,11 +699,11 @@ static void report_clock(void)
     IOConfigTable *t = [desc configTable];
     QEMUPower *inst;
     char model[64];
-    const char *s;
-    int isQemu, probeOnly, r;
-    Class cudaClass, pmuClass;
+    const char *s, *viaName;
+    int isQemu, probeOnly, allowPMU, r, mode;
+    Class cudaClass, pmuClass, ctlClass;
     Method m;
-    id pmu;
+    id ctl;
     unsigned int dirb = 0, b = 0;
 
     if ((s = table_str(t, "Debug Level"))) {
@@ -496,6 +717,7 @@ static void report_clock(void)
     }
     probeOnly = table_yes(t, "Probe Only", 0);
     qpClearBATs = table_yes(t, "Clear BATs", 1);
+    allowPMU = table_yes(t, "PMU", 1);
     isQemu = firmware_is_openbios(model, sizeof(model));
     IOLog(QPP "probe: version " QP_VERSION ", firmware model '%s'%s\n", model,
           isQemu ? " (QEMU)" : "");
@@ -511,38 +733,68 @@ static void report_clock(void)
         IOLog(QPP "this is not the kernel-190.1 Cuda code this module was written for; declining\n");
         return NO;
     }
-    if (qpDebug >= 1)
-        report_clock();
 
+    /* Which power controller does the kernel use? */
     cudaClass = (Class)objc_getClass("AppleCuda");
-    pmu = *(id *)K_PMU_OBJ;
-    pmuClass = pmu ? *(Class *)pmu : 0;
-    if (cudaClass == 0 || pmuClass != cudaClass) {
-        IOLog(QPP "the kernel's power controller is not AppleCuda (class %s); declining\n",
-              pmuClass ? pmuClass->name : "none");
+    pmuClass = (Class)objc_getClass("ApplePMU");
+    ctl = *(id *)K_PMU_OBJ;
+    ctlClass = ctl ? *(Class *)ctl : 0;
+    if (qpDebug >= 1)
+        report_clock(ctlClass != 0 && ctlClass == pmuClass ? "PMU" : "Cuda");
+    if (cudaClass != 0 && ctlClass == cudaClass) {
+        mode = MODE_CUDA;
+        viaName = "via-cuda";
+        m = class_getInstanceMethod(cudaClass, sel_getUid("sendMiscCommand:::::::"));
+        if (m == 0 || (unsigned int)m->method_imp != K_SENDMISC_IMP) {
+            IOLog(QPP "AppleCuda -sendMiscCommand::::::: is not the expected code (%08x); declining\n",
+                  m ? (unsigned int)m->method_imp : 0);
+            return NO;
+        }
+    } else if (pmuClass != 0 && ctlClass == pmuClass) {
+        mode = MODE_PMU;
+        viaName = "via-pmu";
+        if (!allowPMU) {
+            IOLog(QPP "the kernel's power controller is ApplePMU and \"PMU\" = \"No\"; declining\n");
+            return NO;
+        }
+        if (!kernel_matches_pmu()) {
+            IOLog(QPP "this is not the kernel-190.1 ApplePMU code this module was written for; declining\n");
+            return NO;
+        }
+        m = class_getInstanceMethod(pmuClass, sel_getUid("StartPMUTransmission:"));
+        if (m == 0 || (unsigned int)m->method_imp != K_PMU_START_IMP) {
+            IOLog(QPP "ApplePMU -StartPMUTransmission: is not the expected code (%08x); declining\n",
+                  m ? (unsigned int)m->method_imp : 0);
+            return NO;
+        }
+    } else {
+        IOLog(QPP "the kernel's power controller is neither AppleCuda nor ApplePMU (class %s); declining\n",
+              ctlClass ? ctlClass->name : "none");
         return NO;
     }
-    m = class_getInstanceMethod(cudaClass, sel_getUid("sendMiscCommand:::::::"));
-    if (m == 0 || (unsigned int)m->method_imp != K_SENDMISC_IMP) {
-        IOLog(QPP "AppleCuda -sendMiscCommand::::::: is not the expected code (%08x); declining\n",
-              m ? (unsigned int)m->method_imp : 0);
-        return NO;
-    }
+
     {
         DTEntry root;
-        r = DTLookupEntry(0, "/", &root) == kDTSuccess ? find_via(root, 0, 0, &qpViaPA) : 0;
+        r = DTLookupEntry(0, "/", &root) == kDTSuccess ? find_via(root, 0, 0, viaName, &qpViaPA) : 0;
     }
     if (r <= 0) {
-        IOLog(QPP "no via-cuda node with a usable address; declining\n");
+        IOLog(QPP "no %s node with a usable address; declining\n", viaName);
         return NO;
     }
-    if (!via_looks_right(qpViaPA, &dirb, &b)) {
-        IOLog(QPP "VIA at %08x does not look like the Cuda's (DIRB %02x, B %02x); declining\n",
-              qpViaPA, dirb, b);
+    if (!via_looks_right(mode, qpViaPA, &dirb, &b)) {
+        IOLog(QPP "VIA at %08x does not look like the %s's (DIRB %02x, B %02x); declining\n",
+              qpViaPA, mode == MODE_PMU ? "PMU" : "Cuda", dirb, b);
         return NO;
     }
-    IOLog(QPP "Cuda VIA at %08x (DIRB %02x, B %02x); restart: %s, power off: %s%s\n", qpViaPA,
-          dirb, b, qpTakeRestart ? "direct" : "kernel", qpTakePowerOff ? "direct" : "kernel",
+    if (mode == MODE_PMU && !pmu_instance_matches(ctl, qpViaPA))
+        return NO;
+    if (mode == MODE_PMU && qpTakePowerOff) {
+        IOLog(QPP "\"Power Off\" = \"Direct\" applies to Cuda only; the kernel's PMU power-off is used\n");
+        qpTakePowerOff = 0;
+    }
+    IOLog(QPP "%s VIA at %08x (DIRB %02x, B %02x); restart: %s, power off: %s%s\n",
+          mode == MODE_PMU ? "PMU" : "Cuda", qpViaPA, dirb, b,
+          qpTakeRestart ? "direct" : "kernel", qpTakePowerOff ? "direct" : "kernel",
           qpClearBATs ? "" : " (diagnostic: BATs NOT cleared)");
     if (probeOnly) {
         IOLog(QPP "\"Probe Only\" = \"Yes\": nothing changed; declining\n");
@@ -552,14 +804,23 @@ static void report_clock(void)
         IOLog(QPP "nothing to take over (\"Restart\" = \"No\", \"Power Off\" = \"Kernel\"); declining\n");
         return NO;
     }
-    if (!prepare_routine())
+    if (mode == MODE_PMU ? !prepare_routine(qp_pm_start, qp_pm_end)
+                         : !prepare_routine(qp_rm_start, qp_rm_end))
         return NO;
     if (qpDebug >= 2)
         IOLog(QPP "real-mode routine: %u bytes at va %08x pa %08x\n", qpRoutineLen, qpRoutineVA, qpRoutinePA);
 
-    qpOrigSendMisc = (SendMiscIMP)m->method_imp;
-    m->method_imp = (IMP)qp_sendMisc;
-    _objc_flush_caches(cudaClass);
+    qpMode = mode;
+    if (mode == MODE_PMU) {
+        qpPMU = ctl;
+        qpOrigStartPMU = (StartPMUIMP)m->method_imp;
+        m->method_imp = (IMP)qp_startPMU;
+        _objc_flush_caches(pmuClass);
+    } else {
+        qpOrigSendMisc = (SendMiscIMP)m->method_imp;
+        m->method_imp = (IMP)qp_sendMisc;
+        _objc_flush_caches(cudaClass);
+    }
     qpStarted = 1;
 
     inst = [self alloc];
@@ -567,7 +828,10 @@ static void report_clock(void)
     [inst setName:"QEMUPower0"];
     [inst setDeviceKind:"Other"];
     [inst registerDevice];
-    IOLog(QPP "installed: AppleCuda -sendMiscCommand::::::: now goes through this module\n");
+    if (mode == MODE_PMU)
+        IOLog(QPP "installed: ApplePMU -StartPMUTransmission: now goes through this module\n");
+    else
+        IOLog(QPP "installed: AppleCuda -sendMiscCommand::::::: now goes through this module\n");
     return YES;
 }
 

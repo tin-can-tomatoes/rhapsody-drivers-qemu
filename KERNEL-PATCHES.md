@@ -463,9 +463,12 @@ runs), and a clean post-install image with all six (`apply all`) and the
 DEC table reached the Setup Assistant on rig B with BOOTP over tulip (1
 run).
 
-**Seen but not fixed.** `reboot` with `via=pmu`: QEMU resets, the firmware
-dies on the stale BATs as on g3beige, and QEMUPower handles only Cuda.
-`sungem` with the stock `drvPPCGem`: works for a few connections, then
+**`reboot`.** With `via=pmu` QEMU resets on the kernel's PMU command 0xD0,
+and the firmware then dies on the stale BATs as on g3beige; QEMUPower 1.1
+handles this (README.md, "QEMUPower: restart"). With Cuda, QEMUPower works
+as on g3beige.
+
+**Seen but not fixed.** `sungem` with the stock `drvPPCGem`: works for a few connections, then
 stops; QEMU 8.2's `sungem_eval_cascade_irq()` has the MAC status and mask
 operands swapped, so the driver's mask-all writes set RXMAC, which the
 driver leaves enabled, and the line stays asserted (millions of status

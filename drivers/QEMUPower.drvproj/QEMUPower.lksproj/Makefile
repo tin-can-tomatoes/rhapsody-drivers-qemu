@@ -4,7 +4,7 @@
 
 NAME = QEMUPower
 
-PROJECTVERSION = 1.0
+PROJECTVERSION = 1.1
 PROJECT_TYPE = Kernel Server
 LANGUAGE = English
 

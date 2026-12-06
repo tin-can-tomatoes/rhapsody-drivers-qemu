@@ -41,7 +41,7 @@ below).
 | QEMUVirtioNet 1.0 | `virtio-net-pci` (modern, `disable-legacy=on`) | Works under QEMU 8.2 with user-mode networking: BOOTP, ping, telnet, ftp at 7–9 MB/s. Tap/bridged networking and the transitional device ID untested. |
 | QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
 | QEMUES1370 1.0 | `ES1370` (PCI, I/O BAR) | Works under QEMU 8.2 with the `wav` audio backend (recorded and analysed on the host): tones at the right frequency and level, correct channels, bit-exact data, 90 s with no gap on both kernels, system beep, `SNDSetVolume` in 2 dB steps. **Not yet heard through a real audio backend.** On the stock kernel it keeps QEMUIdle from napping while sound plays (a full host core); sounds over about 100 s can lose their end there. |
-| QEMUPower 1.0 | none (the Cuda's restart command) | Works under QEMU 8.2 on the stock and the patched kernel: guest `reboot` came back 15 times out of 15 on g3beige (0 of 5 without it), and once on mac99 with Cuda; `halt` ends QEMU with or without it. On mac99 with the PMU it declines, and `reboot` does not restart there. |
+| QEMUPower 1.1 | none (the Cuda's or the PMU's restart command) | Works under QEMU 8.2: guest `reboot` came back on g3beige (1.0: 15 of 15; 1.1: 6 of 6 on the stock and the patched kernel), on mac99 with Cuda (4 of 4) and on mac99 with the PMU (6 of 6, and the login window's Restart button 5 of 5 on a clean image); 0 of 5 without it, and 0 of 1 on the PMU with the BAT clearing switched off. `halt` ends QEMU with or without it. |
 | Kernel patches (`tools/rhap-qemu-kernel.py`) | g3beige: `heathrow-levels`, `timebase-of`, `rtc-trust`; mac99: `mpic-sources`, `mpic-mask-unknown`, `pmu-gpio1-off` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak, and with `rtc-trust` the host's date at boot from a disk a year old; byte-identical after undo. With the three mac99 patches (and `timebase-of`) both mac99 variants reach the login window and the desktop. See `KERNEL-PATCHES.md`. |
 
 For every emulated device, the driver behind it and the remaining gaps, see
@@ -281,9 +281,9 @@ Findings:
   "mac99".
   - `via=pmu` (the default; PMU, QEMU's USB keyboard and mouse): input by
     the USB keyboard and the virtio tablet; network by tulip (stock DEC
-    driver, interrupts) or virtio-net; `halt` works; `reboot` does not
-    restart (the firmware dies on the stale BATs, and QEMUPower handles
-    only Cuda): quit and relaunch QEMU.
+    driver, interrupts) or virtio-net; `halt` works; `reboot` works with
+    QEMUPower 1.1 (6 of 6; without it the firmware dies on the stale BATs,
+    as on g3beige).
   - `usb=off` (Cuda, ADB): also needs an Open Firmware `nvramrc` (the
     launcher passes it) because the kernel's `/dev/nvram` probe would
     fault; ADB keyboard; `reboot` works with QEMUPower.
@@ -753,32 +753,60 @@ server … press 'c'". Press `c`.
   0x4, before the display is initialised). The same happens with QMP
   `system_reset` once the kernel has started, on both rigs and with or
   without `-icount`; a reset while the firmware is still running works.
-- **What the driver does.** Through the Objective-C runtime it replaces
-  AppleCuda's `-sendMiscCommand:::::::` (the original is kept and called
-  for everything else). For the restart command it switches interrupts
-  off, enters real mode in a small routine copied into a wired page,
-  clears all eight BAT registers, sends RESET_SYSTEM to the Cuda by polling
-  its VIA, and waits for QEMU to reset. Power-off is left to the kernel's
-  own path, which already works (`"Power Off" = "Direct"` sends POWERDOWN
-  the same way).
+- **What the driver does (Cuda: g3beige, mac99 `usb=off`).** Through the
+  Objective-C runtime it replaces AppleCuda's `-sendMiscCommand:::::::`
+  (the original is kept and called for everything else). For the restart
+  command it switches interrupts off, enters real mode in a small routine
+  copied into a wired page, clears all eight BAT registers, sends
+  RESET_SYSTEM to the Cuda by polling its VIA, and waits for QEMU to reset.
+  Power-off is left to the kernel's own path, which already works
+  (`"Power Off" = "Direct"` sends POWERDOWN the same way).
+- **PMU (mac99 `via=pmu`, version 1.1).** There the kernel's power
+  controller is ApplePMU, whose `-sendMiscCommand:::::::` only queues the
+  request for the driver's thread. QEMUPower replaces ApplePMU's
+  `-StartPMUTransmission:`, which the driver calls only when no transfer
+  is in progress and which puts the first byte of a request into the VIA
+  shift register and drops TREQ. The PMU reset is the one byte 0xD0 (no
+  arguments, no reply), and QEMU acts on it as soon as TREQ goes low. For
+  that request the routine clears the BATs in real mode and then makes the
+  driver's own three register writes (shift register out, SR = 0xD0, TREQ
+  low); every other request goes to the original. Power-off stays with the
+  kernel (PMU SHUTDOWN works).
 - **Safety.** It engages only under OpenBIOS (or a `QEMU,…` device-tree
-  node), on kernel-190.1 (eight Cuda-code words checked), when AppleCuda
-  is the kernel's power controller and the VIA's direction register reads
-  as the Cuda's. It logs the Cuda clock against the kernel clock once at
-  load, and whether the kernel has the `rtc-trust` patch.
+  node), on kernel-190.1 (eight Cuda-code words checked; for the PMU
+  fourteen more ApplePMU words and the two length-table entries for 0xD0),
+  when AppleCuda or ApplePMU is the kernel's power controller and its
+  method is the expected code, and when the VIA looks right: the Cuda's
+  direction register as the Cuda driver sets it, or for the PMU TREQ as an
+  output, ApplePMU's register layout and its port-B pointer equal to the
+  device tree's `via-pmu`. Otherwise it logs why and declines. It logs the
+  Cuda or PMU clock against the kernel clock once at load, and whether the
+  kernel has the `rtc-trust` patch.
 - **Measured**: with QEMUIdle, QEMUTablet and the network driver loaded,
-  guest `reboot` came back 15 times out of 15 (rig A 10, rig B 5, three
-  of them with QEMUES1370 and `-device ES1370`; 13 with the released
-  build), 70–81 s from the command to a shell; `halt` ended
-  QEMU 14 times out of 14 after 22.9–27.5 s. Without the driver (guest
+  version 1.0: guest `reboot` came back 15 times out of 15 on g3beige (rig
+  A 10, rig B 5, three of them with QEMUES1370 and `-device ES1370`; 13
+  with the released build), 70–81 s from the command to a shell; `halt`
+  ended QEMU 14 times out of 14 after 22.9–27.5 s. Version 1.1: mac99 PMU
+  6 of 6 (73.9–78.1 s), mac99 Cuda 4 of 4 (67.1–77.5 s), g3beige rig A 3
+  of 3 and rig B 3 of 3 (73.8–82.6 s); `halt` 7 of 7 (22.8–28.3 s). On a
+  freshly installed clean image the login window's Restart button came
+  back 5 of 5 on the PMU variant and 1 of 1 on Cuda, and its Shutdown
+  button ended QEMU 20–21 s later (4 of 4). Without the driver (guest
   `reboot` or QMP `system_reset` after the kernel started), or with the
   diagnostic `"Clear BATs" = "No"`, the CPU was left at 0x4 every time
-  (5 of 5).
-- **Table keys**: `"Restart"` (`Yes`), `"Power Off"` (`Kernel`/`Direct`),
-  `"Require OpenBIOS"`, `"Probe Only"`, `"Debug Level"`; `"Clear BATs"`
-  exists only to show why it is needed.
-- **Not verified**: the Workspace / login-window Restart and Shut Down
-  buttons; real hardware.
+  (g3beige 5 of 5; PMU 1 of 1, where QEMU's trace showed the reset command
+  arriving).
+- **Table keys**: `"Restart"` (`Yes`), `"Power Off"` (`Kernel`/`Direct`,
+  Cuda only), `"Require OpenBIOS"`, `"Probe Only"`, `"Debug Level"`, `"PMU"`
+  (`Yes`; `No` keeps the module off ApplePMU machines, as 1.0);
+  `"Clear BATs"` exists only to show why it is needed.
+- **Limits**: once, on the PMU variant, the first restart after the Setup
+  Assistant had configured a fresh clean image restarted the machine but
+  start-up then stopped at "Mounting remote file systems" with the CPU
+  idle, until QEMU was relaunched; not reproduced in the other PMU
+  restarts and not traced.
+- **Not verified**: the Workspace's own Restart and Shut Down menu items;
+  real hardware.
 
 ## Not done, and what next
 - **virtio-blk**: not built. Disk throughput did not show up as a
