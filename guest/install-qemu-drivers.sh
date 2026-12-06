@@ -8,7 +8,7 @@
 D=/private/Drivers/ppc
 F=/etc/startup/0700_Devices
 LIST="$*"
-[ -z "$LIST" ] && LIST="QEMUTablet QEMUIdle QEMUVirtioNet QEMUES1370"
+[ -z "$LIST" ] && LIST="QEMUTablet QEMUIdle QEMUVirtioNet QEMUES1370 QEMUPower"
 for d in $LIST; do
     if [ ! -f $d-bundle.tar ]; then echo "$d-bundle.tar not here; skipped"; continue; fi
     rm -rf $D/$d.config

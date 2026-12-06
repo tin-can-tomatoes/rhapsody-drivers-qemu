@@ -1,0 +1,5 @@
+#
+# No ports advertised.  WIRE keeps the server resident (without it loading
+# a module faulted the kernel in earlier work).
+#
+WIRE

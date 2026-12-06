@@ -49,7 +49,8 @@ ships with QEMU itself.
 | Sound | `AC97`, `intel-hda`, `virtio-sound-pci` | none | — | **GAP** (low priority now) | No driver; QEMUES1370 covers playback. PPCAwacs and Burgundy find no device on g3beige. |
 | **Idle guest CPU use** | (virtual CPU halt) | **QEMUIdle** | **This repository** | **NEW** | Idle host CPU falls from 100 % of a core to 2–18 %. One inconclusive keyboard auto-repeat observation; see the README. |
 | Real-time clock | Cuda RTC | kernel | Stock | **GAP** | "Preposterous time in Real Time Clock" at every boot; the date is taken from the root file system instead. Set the date after boot, by hand or over the network. QEMU answers the kernel's time request correctly (traced); the kernel reads it asynchronously and its boot-time check still sees a time before 1971. Not patched. |
-| Power off | Cuda | kernel | Stock | **GAP** | `halt` stops the system but QEMU keeps running; close it by hand. `reboot` works. Cause (disassembly): the power-off path sends PMU commands and only when a PMU driver exists; g3beige has a Cuda, so nothing is sent. Not patched. |
+| Power off | Cuda | kernel | Stock | **Works** | `halt` ends QEMU 23–27 s after the command (Cuda POWERDOWN). |
+| Restart | Cuda | **QEMUPower** | **This repository** | **NEW** | Stock: `reboot` (and QMP `system_reset`) leaves the CPU dead in the firmware, because QEMU's CPU reset keeps the kernel's BAT registers. QEMUPower clears them before the reset: 15 of 15 restarts came back. |
 | Paravirtual disk | `virtio-blk-pci`, `virtio-scsi-pci` | none | — | **GAP** (low priority) | Not written. Disk speed was not a bottleneck, and a loadable driver could not hold the boot volume. [VIRTIO-NOTES.md](VIRTIO-NOTES.md) describes what it would take. |
 | Other PCI SCSI | e.g. `lsi53c895a` | built-in Symbios driver | Stock | *Untested* | Expected to be stopped by the PCI interrupt problem with the stock kernel; not tried with the kernel patch. |
 | Serial ports | ESCC | PPCSerialPort | Stock | *Untested* | |
@@ -64,6 +65,7 @@ ships with QEMU itself.
 | **QEMUVirtioNet** | no usable network at all | working network under user-mode networking |
 | **QEMUIdle** | an idle loop that spins | an idle guest no longer uses a whole host core |
 | **QEMUES1370** | no sound at all | system beep and application sound through `-device ES1370` |
+| **QEMUPower** | a restart that kills the firmware | `reboot` restarts the guest |
 | **`tools/rhap-qemu-kernel.py`** (`heathrow-levels`, `timebase-of`) | lost PCI interrupts; `-icount` for correct time | optional kernel patches for QEMU images: stock DEC network driver on `tulip`, stock USB keyboard and mouse, correct time at full speed. Applied from the host, dry run by default, undo restores the image byte for byte. |
 | **`guest/install-dec21143.sh`** | a DEC table that omits QEMU's 21143 ID | lets the stock DEC21x4 driver bind to `tulip` (used with the kernel patch) |
 
@@ -80,20 +82,17 @@ still are.
 1. **Real-time clock.** The date is wrong at every boot until set. QEMU's
    answer is correct; the kernel's boot-time check runs into an ordering
    problem with the asynchronous Cuda reply that was not pinned down.
-2. **Power off.** `halt` does not end the QEMU process: the kernel's
-   power-off path only talks to a PMU, and g3beige has a Cuda. A fix needs
-   new code that sends the Cuda power-down command.
-3. **Absolute USB pointer.** QEMU's `usb-tablet` is not driven even with the
+2. **Absolute USB pointer.** QEMU's `usb-tablet` is not driven even with the
    kernel patch; QEMUTablet over virtio covers this.
-4. **mac99.** The New World machine type does not boot to the desktop, so
+3. **mac99.** The New World machine type does not boot to the desktop, so
    anything that only exists there (the PMU, the `sungem` NIC, booting an
    installer disc as a CD) is out of reach. The kernel patch does not
    change mac99's interrupt path.
-5. **Scrolling.** Not possible as real events; only a key mapping could
+4. **Scrolling.** Not possible as real events; only a key mapping could
    approximate it.
-6. **Paravirtual disk.** Useful only for secondary volumes.
-7. **Host integration** beyond the network: shared folders, clipboard.
-8. **Sound input, and sound through other devices.** QEMUES1370 plays
+5. **Paravirtual disk.** Useful only for secondary volumes.
+6. **Host integration** beyond the network: shared folders, clipboard.
+7. **Sound input, and sound through other devices.** QEMUES1370 plays
    only; nothing records, and AC97, HDA and virtio-sound have no driver.
 
 Licensed under the MIT License; see [LICENSE](LICENSE).

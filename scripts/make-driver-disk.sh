@@ -16,9 +16,11 @@
 #       /sbin/fsck -y
 #       /sbin/mount -uw /
 #       mkdir /tmp/q; cd /tmp/q
-#       dd if=/dev/rhd1h bs=512 count=600 | tar xf -
+#       dd if=/dev/rhd1h bs=512 count=1000 | tar xf -
 #       sh install-qemu-drivers.sh
 #       reboot
+#   (Until QEMUPower is loaded, that restart stops in the firmware under
+#   QEMU: once the disks are synced, quit QEMU and start it again.)
 #   (If the disk is attached elsewhere, find it with "dmesg | grep hd".)
 #   Workspace Manager will call the disk "unreadable" in a GUI session:
 #   click Ignore, never Initialize.
@@ -39,6 +41,6 @@ dd if="$T.tar" of="$OUT" conv=notrunc status=none
 NAMES=$(cd "$T" && ls | tr '\n' ' ')
 rm -rf "$T" "$T.tar"
 echo "$OUT: tar of ${NAMES}($SECTORS sectors)"
-if [ "$SECTORS" -gt 600 ]; then
-    echo "make-driver-disk.sh: more than 600 sectors: use count=$SECTORS in the dd command" >&2
+if [ "$SECTORS" -gt 1000 ]; then
+    echo "make-driver-disk.sh: more than 1000 sectors: use count=$SECTORS in the dd command" >&2
 fi
