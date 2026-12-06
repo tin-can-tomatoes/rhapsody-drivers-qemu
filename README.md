@@ -1,6 +1,6 @@
 # rhapsody-drivers-qemu
 
-Three loadable drivers that make Rhapsody 5.6 (Mac OS X Server 1.2v3,
+Four loadable drivers that make Rhapsody 5.6 (Mac OS X Server 1.2v3,
 PowerPC) work better under QEMU, and measurements of how well the system
 runs there with QEMU's emulated devices as they are.
 
@@ -9,7 +9,7 @@ the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
 (kernel-190.1). It has two parts:
 
 - **Phase 1:** what works with the emulated devices as they are, measured.
-- **Phase 2:** three new loadable DriverKit drivers, built in the guest
+- **Phase 2:** four new loadable DriverKit drivers, built in the guest
   with Apple's tools and tested against the stock kernel:
   - **QEMUTablet**: absolute pointer through `virtio-tablet-pci`. The host
     and guest pointers stay in sync with no mouse grab.
@@ -17,6 +17,9 @@ the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
     telnet and ftp work, at about 7–9 MB/s.
   - **QEMUIdle**: an idle guest no longer keeps a host core at 100 %
     (measured 100 % → 5–13 %).
+  - **QEMUES1370**: sound output through `-device ES1370`: the system
+    beep, SoundKit sound and volume, 44.1 kHz 16-bit
+    stereo, polled, on the stock kernel too.
 
 Also here: `VIRTIO-NOTES.md`, an implementer's guide to virtio drivers on
 this OS (virtio-blk next), and `KERNEL-PATCHES.md` with
@@ -31,6 +34,7 @@ that make PCI interrupts work on g3beige and give correct guest time without
 | QEMUTablet 1.0 | `virtio-tablet-pci` | Works under QEMU 8.2 with pointer input injected through QMP (`input-send-event`), checked with screenshots: tracking, clicks, double-clicks, log out and resolution changes. **Not yet used in an interactive QEMU window** (GTK, SDL, Cocoa or VNC). |
 | QEMUVirtioNet 1.0 | `virtio-net-pci` (modern, `disable-legacy=on`) | Works under QEMU 8.2 with user-mode networking: BOOTP, ping, telnet, ftp at 7–9 MB/s. Tap/bridged networking and the transitional device ID untested. |
 | QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
+| QEMUES1370 1.0 | `ES1370` (PCI, I/O BAR) | Works under QEMU 8.2 with the `wav` audio backend (recorded and analysed on the host): tones at the right frequency and level, correct channels, bit-exact data, 90 s with no gap on both kernels, system beep, `SNDSetVolume` in 2 dB steps. **Not yet heard through a real audio backend.** On the stock kernel it keeps QEMUIdle from napping while sound plays (a full host core); sounds over about 100 s can lose their end there. |
 | Kernel patches (`tools/rhap-qemu-kernel.py`) | `heathrow-levels`, `timebase-of` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak; byte-identical after undo. See `KERNEL-PATCHES.md`. |
 
 For every emulated device, the driver behind it and the remaining gaps, see
@@ -39,7 +43,7 @@ For every emulated device, the driver behind it and the remaining gaps, see
 Everything here was tested only under QEMU 8.2 on a Linux host, with input
 injected through QMP. These are drivers for emulated devices; none of them
 does anything on a real Mac (QEMUIdle stays inactive unless the device tree
-shows QEMU's OpenBIOS). All three **poll** their devices instead of using
+shows QEMU's OpenBIOS). All four **poll** their devices instead of using
 interrupts, because PCI interrupts do not work for the stock kernel on
 QEMU's PowerPC Mac machines: on g3beige they cause an interrupt storm that
 hangs the guest, and on mac99 they are never delivered (`VIRTIO-NOTES.md`
@@ -56,7 +60,7 @@ The drivers are built inside Rhapsody with Apple's Mac OS X Server 1.0
 developer tools, which most users will not have, so the built drivers are
 attached to this repository's releases rather than kept in the source tree.
 The release holds one tar per driver (`QEMUTablet-bundle.tar`,
-`QEMUVirtioNet-bundle.tar`, `QEMUIdle-bundle.tar`) and the guest installer
+`QEMUVirtioNet-bundle.tar`, `QEMUIdle-bundle.tar`, `QEMUES1370-bundle.tar`) and the guest installer
 `install-qemu-drivers.sh`; it also carries copies of the host tools
 `rhap-add-drivers.py` and `rhap-qemu-kernel.py` and of the guest script
 `install-dec21143.sh`, which are in this source tree as well. See "Installing the drivers" below.
@@ -89,7 +93,7 @@ The release holds one tar per driver (`QEMUTablet-bundle.tar`,
 
 ## Recommended command line (stock kernel)
 
-`scripts/rhapsody-qemu.sh DISK [-s] [-g WxHxD] [-m MB] [-p PORTBASE] [-n] [-d gtk|sdl|vnc=:1|none] [-f NDRV] [-x ARGS] [--patched-kernel] [--print]`
+`scripts/rhapsody-qemu.sh DISK [-s] [-g WxHxD] [-m MB] [-p PORTBASE] [-n] [-d gtk|sdl|vnc=:1|none] [-f NDRV] [-x ARGS] [-a AUDIO] [--patched-kernel] [--print]`
 runs (with `qemu_vga.ndrv` found in `DIR`):
 
     qemu-system-ppc -L DIR \
@@ -107,6 +111,11 @@ virtio-net, `-usb -device usb-kbd,port=2`; see KERNEL-PATCHES.md). `-x` adds QEM
 arguments (for example a second disk), `-n` leaves out the network. The
 QEMU binary can be changed with the `QEMU` environment variable.
 
+`-a AUDIO` adds QEMU's ES1370 sound device for QEMUES1370, with the QEMU
+audio backend AUDIO (`pa`, `alsa`, `sdl`, `coreaudio`, `dsound`, `oss`,
+`none`; `wav:FILE` records to a WAV file). Without `-a` there is no sound
+device.
+
 Why each part is there:
 
 | Option | Reason (evidence in Phase 1) |
@@ -118,6 +127,7 @@ Why each part is there:
 | `virtio-tablet-pci` | Absolute pointer, so no grab and no "escape" key is needed. Needs **QEMUTablet**. The ADB mouse stays as a fallback. |
 | `virtio-net-pci,disable-legacy=on,romfile=` | Network. Needs **QEMUVirtioNet**. `romfile=` is required because Ubuntu's package lacks `efi-virtio.rom`. |
 | `-nic none` | Removes the default NIC (ne2k_pci), which has no driver and no ROM in this package. |
+| `-audiodev ...,id=snd0 -device ES1370,audiodev=snd0` (only with `-a`) | Sound. Needs **QEMUES1370**. The ES1370 needs only an I/O BAR and a polled position, so it works on the stock kernel. |
 
 **Display backends**: the seamless pointer comes from the absolute device.
 It should work with any backend that sends absolute coordinates: GTK, SDL,
@@ -282,8 +292,8 @@ Findings:
   `intel-hda`/`ich9-intel-hda` and `virtio-sound-pci`; ISA `sb16`,
   `cs4231a`, `gus` and `adlib` (g3beige has no ISA bus); and `usb-audio`
   (USB does not work with the stock kernel; with the kernel patch, USB
-  audio was not tried). An ES1370 or virtio-sound driver would
-  have to poll like the drivers here. Not built.
+  audio was not tried). QEMUES1370 (Phase 2) now drives the ES1370; the
+  others still have no driver.
 - **Scroll wheel**: this OS has no wheel event. `NX_LASTEVENT` is 15 in
   1.2v3's `bsd/dev/event.h`, and no event type or EventDriver method
   carries wheel deltas. QEMUTablet reads `REL_WHEEL` but only counts it
@@ -292,7 +302,7 @@ Findings:
 
 ## Phase 2: drivers built
 
-All three are DriverKit kernel servers (`*.config` bundles in
+All four are DriverKit kernel servers (`*.config` bundles in
 `/private/Drivers/ppc`). They are built in the guest with the Mac OS X
 Server 1.0 developer tools (`cd X.drvproj && gnumake`) and loaded with
 `driverLoader D=X`. Each logs through IOLog with a fixed prefix, declines
@@ -305,6 +315,7 @@ machines with the stock kernel (see `VIRTIO-NOTES.md` §5).
 | QEMUTablet | `drivers/QEMUTablet.drvproj` | `QEMUTablet-bundle.tar` |
 | QEMUVirtioNet | `drivers/QEMUVirtioNet.drvproj` | `QEMUVirtioNet-bundle.tar` |
 | QEMUIdle | `drivers/QEMUIdle.drvproj` | `QEMUIdle-bundle.tar` |
+| QEMUES1370 | `drivers/QEMUES1370.drvproj` | `QEMUES1370-bundle.tar` |
 | shared virtio 1.0 transport | `drivers/common/virtio_pci.[ch]` (a copy is in each project that uses it) | |
 
 **The copies of `virtio_pci.[ch]`**: QEMUTablet and QEMUVirtioNet each
@@ -333,8 +344,8 @@ host, `/dev/sdX`). The drivers are then loaded from the image's very first
 boot, including the first boot of a fresh installation into the Setup
 Assistant. It needs Python 3 (standard library only) and no guest.
 
-    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar
-    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar --write
+    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar QEMUES1370-bundle.tar
+    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar QEMUES1370-bundle.tar --write
     tools/rhap-add-drivers.py rhapsody.img --list
     tools/rhap-add-drivers.py rhapsody.img --remove QEMUIdle --write
     tools/rhap-add-drivers.py rhapsody.img --undo rhapsody.img.rhap-add-drivers-DATE.undo
@@ -422,7 +433,7 @@ Linux.
 
 #### Inside the guest
 Without a network yet (the usual case):
-1. On the host, put the release's three `*-bundle.tar` files (and
+1. On the host, put the release's `*-bundle.tar` files (and
    optionally its `install-qemu-drivers.sh`) in one directory and run
    `scripts/make-driver-disk.sh qemu-drivers.img DIR`
 2. Boot single-user with that disk as the second IDE disk:
@@ -441,7 +452,7 @@ never Initialize.
 
 `install-qemu-drivers.sh` unpacks the bundles into `/private/Drivers/ppc`
 (root/wheel, read-only, as `driverLoader` requires). It adds `driverLoader
-D=QEMUTablet`, `D=QEMUIdle` and `D=QEMUVirtioNet` after the SCSIServer line
+D=QEMUTablet`, `D=QEMUIdle`, `D=QEMUVirtioNet` and `D=QEMUES1370` after the SCSIServer line
 of `/etc/startup/0700_Devices`. Run with names to install only some of
 them. With a network, copy the tars and the script over with ftp
 instead and run the script as root in the directory that holds them.
@@ -595,6 +606,56 @@ server … press 'c'". Press `c`.
     real keyboard because none was available here. If keys repeat,
     remove the `D=QEMUIdle` line from `0700_Devices`.
 
+### QEMUES1370: sound output
+- **Device choice.** QEMU's PCI sound devices are ES1370, AC97, HDA and
+  virtio-sound. The ES1370 is the simplest: one I/O BAR, one playback
+  channel that loops over a buffer and reports its position, and an exact
+  44.1 kHz divider. I/O space works on g3beige: OpenBIOS put BAR0 at port
+  0x1000, the PCI node's `ranges` maps I/O to CPU 0xfe000000, and the
+  registers read back QEMU's reset values through an uncached mapping.
+- **How it works.**
+  - An `IOAudio` subclass, so the system beep, SoundKit and the Sound
+    preferences go through it. Playback only, 44.1 kHz 16-bit stereo.
+  - DAC2 loops over a 32 KB physically contiguous ring (assembled from
+    wired pages when one allocation is not contiguous). A driver thread
+    reads the position every 10 ms and copies IOAudio's data 80 ms ahead,
+    swapping to little-endian and applying the volume (QEMU does not
+    emulate the codec's mixer). IOAudio's I/O thread retires its blocks
+    from its receive timeout. No interrupts.
+  - After a sound, DAC2 runs on silence for 500 ms: switched off at once,
+    QEMU dropped the last ~0.3 s that it had already taken from the ring.
+  - "Keep CPU Awake": on the stock kernel under `-icount shift=auto`, a
+    napping CPU (QEMUIdle) stalled the poll thread for up to 0.36 s
+    (131 underruns in 60 s). While sound plays the driver keeps a
+    lowest-priority thread runnable so QEMUIdle does not nap. `Auto`
+    (default) does this unless the kernel has the `timebase-of` patch.
+- **Measured** (QEMU 8.2, `wav` backend, analysed with `tools/wavcheck.py`;
+  QEMUIdle, QEMUTablet and the network driver loaded):
+  - 1000.003 Hz and 440.007 Hz tones; peak 8191 for 8192 at 0 dB;
+    left-only and right-only tones in the right channel;
+  - a +1-per-frame counter (`qsndtest -r`) arrived complete and in order
+    for 90 s on both kernels, and for 120 s and 240 s on the patched
+    kernel, also under a compile-and-`find` load;
+  - `SNDSetVolume(v, v)`: 43 = 0 dB, 2 dB per step (40: -6.00 dB, 32:
+    -21.99 dB, 24: -37.96 dB), 1 and 0 silent;
+  - the system beep (`SystemBeep.snd`) recorded sample for sample;
+  - rate: 44,089 / 44,105 frames per wall-clock second (stock / patched
+    kernel); host CPU while playing 100 % / 12 %;
+  - installed with `rhap-add-drivers.py` on a fresh clean image: attached
+    at the first boot, beep recorded in the Setup Assistant.
+- **Table keys**: `"Poll Interval"` (ms, 10), `"Lookahead"` (ms, 80),
+  `"Drain Time"` (ms, 500), `"Keep CPU Awake"` (`Auto`/`Yes`/`No`),
+  `"Initial Attenuation"` (dB, 0), `"Debug Level"`, `"Probe Only"`,
+  `"Allow Other Hardware"`.
+- **Limits**:
+  - not yet heard through a real backend (pa, alsa, sdl, coreaudio);
+  - on the stock kernel: a full host core while playing, and sounds over
+    about 100 s can lose their end (the guest clock runs about 0.84 %
+    fast there; 0.95 s of a 240 s sound was lost);
+  - real ES1370 cards are refused by default (their mixer is not set up);
+  - no recording; one device; the Sound preferences slider itself was not
+    operated in testing (the same SoundKit volume call was).
+
 ## Not done, and what next
 - **virtio-blk**: not built. Disk throughput did not show up as a
   bottleneck in any measurement here, and a loadable driver cannot hold
@@ -612,7 +673,8 @@ server … press 'c'". Press `c`.
   was out of scope for this work.
 - **Real-time clock** at boot, and **`halt` power-off**: causes described
   above and in KERNEL-PATCHES.md; neither is patched.
-- **ES1370 / virtio-sound** audio driver: not started.
+- **Sound** beyond QEMUES1370: no recording; no AC97, HDA or
+  virtio-sound driver; a real audio backend not yet tried.
 - **Unverified**:
   - the interactive GTK/SDL/VNC pointer behaviour (only QMP was
     available here);
@@ -621,7 +683,8 @@ server … press 'c'". Press `c`.
   - the transitional virtio-net ID;
   - tap networking;
   - long-run stability (test runs here lasted up to about 30 minutes);
-  - display drawing speed.
+  - display drawing speed;
+  - sound through a real QEMU audio backend; the Sound preferences slider.
 
 ## Files
 | Path | What |
@@ -639,6 +702,8 @@ server … press 'c'". Press `c`.
 | `tools/tn.py` | minimal scriptable telnet client: logs in through the forwarded telnet port, runs one command, prints the session |
 | `tools/rhap-add-drivers.py` | installs driver bundles into a raw Rhapsody disk image from the host, without booting it (see "Installing the drivers") |
 | `tools/ftpget.py` | FTP throughput test through the forwarded ftp port (active mode over QEMU's user networking); used for the figures above |
+| `guest/qsndtest.c` | guest test tool for QEMUES1370: tones, one-channel tones, a frame counter for gap checks, `SNDSetVolume` |
+| `tools/wavcheck.py` | analyses a WAV recorded by QEMU's `wav` audio backend: frequency, levels, channels, discontinuities, counter breaks (needs numpy) |
 
 ## Related repositories
 

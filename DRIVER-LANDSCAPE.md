@@ -45,7 +45,8 @@ ships with QEMU itself.
 | USB keyboard and mouse | `pci-ohci`, `usb-kbd`, `usb-mouse` | built-in USB HID (boot protocol) + `heathrow-levels` patch | **This repository** + Stock | **NEW** (needs the kernel patch) | Enumerated; typing and relative motion with clicks work. A device alone on root-hub port 1 was never enumerated, one on port 2 was; the launcher uses `usb-kbd,port=2`. The mouse is relative, so it needs QEMU's pointer grab. |
 | USB tablet | `usb-tablet` | built-in USB HID | Stock | **GAP** (even with the kernel patch) | Enumerated with the patch, but never driven: QEMU's tablet is not a boot-protocol device, and the stock driver only handles boot keyboards and mice. Use `virtio-tablet-pci` with QEMUTablet. |
 | USB storage, audio, hubs | `usb-storage`, `usb-audio`, … | built-in USB stack | Stock | *Untested* | Not tried, with or without the kernel patch. |
-| Sound | none on `g3beige` | PPCAwacs, Burgundy | Stock | **GAP** | The machine has no sound device the stock drivers know. QEMU offers PCI `ES1370`, `AC97`, HDA and `virtio-sound-pci`; there is no driver for any of them. |
+| **Sound output** | `ES1370` | **QEMUES1370** | **This repository** | **NEW** | 44.1 kHz 16-bit stereo through IOAudio: system beep, SoundKit, volume. Polled, works on the stock kernel (keeps QEMUIdle from napping while playing there). Verified by recording with QEMU's `wav` backend; not yet through a real audio backend. No recording. |
+| Sound | `AC97`, `intel-hda`, `virtio-sound-pci` | none | — | **GAP** (low priority now) | No driver; QEMUES1370 covers playback. PPCAwacs and Burgundy find no device on g3beige. |
 | **Idle guest CPU use** | (virtual CPU halt) | **QEMUIdle** | **This repository** | **NEW** | Idle host CPU falls from 100 % of a core to 2–18 %. One inconclusive keyboard auto-repeat observation; see the README. |
 | Real-time clock | Cuda RTC | kernel | Stock | **GAP** | "Preposterous time in Real Time Clock" at every boot; the date is taken from the root file system instead. Set the date after boot, by hand or over the network. QEMU answers the kernel's time request correctly (traced); the kernel reads it asynchronously and its boot-time check still sees a time before 1971. Not patched. |
 | Power off | Cuda | kernel | Stock | **GAP** | `halt` stops the system but QEMU keeps running; close it by hand. `reboot` works. Cause (disassembly): the power-off path sends PMU commands and only when a PMU driver exists; g3beige has a Cuda, so nothing is sent. Not patched. |
@@ -62,6 +63,7 @@ ships with QEMU itself.
 | **QEMUTablet** | relative ADB mouse with pointer grab | the guest pointer follows the host pointer |
 | **QEMUVirtioNet** | no usable network at all | working network under user-mode networking |
 | **QEMUIdle** | an idle loop that spins | an idle guest no longer uses a whole host core |
+| **QEMUES1370** | no sound at all | system beep and application sound through `-device ES1370` |
 | **`tools/rhap-qemu-kernel.py`** (`heathrow-levels`, `timebase-of`) | lost PCI interrupts; `-icount` for correct time | optional kernel patches for QEMU images: stock DEC network driver on `tulip`, stock USB keyboard and mouse, correct time at full speed. Applied from the host, dry run by default, undo restores the image byte for byte. |
 | **`guest/install-dec21143.sh`** | a DEC table that omits QEMU's 21143 ID | lets the stock DEC21x4 driver bind to `tulip` (used with the kernel patch) |
 
@@ -75,24 +77,23 @@ longer a gap for an image that carries the `heathrow-levels` kernel patch
 (see [KERNEL-PATCHES.md](KERNEL-PATCHES.md)). With the stock kernel they
 still are.
 
-1. **Sound.** Nothing at all. A polled driver for `ES1370` or
-   `virtio-sound-pci` would follow the same pattern as the drivers here (or,
-   with the kernel patch, could use interrupts).
-2. **Real-time clock.** The date is wrong at every boot until set. QEMU's
+1. **Real-time clock.** The date is wrong at every boot until set. QEMU's
    answer is correct; the kernel's boot-time check runs into an ordering
    problem with the asynchronous Cuda reply that was not pinned down.
-3. **Power off.** `halt` does not end the QEMU process: the kernel's
+2. **Power off.** `halt` does not end the QEMU process: the kernel's
    power-off path only talks to a PMU, and g3beige has a Cuda. A fix needs
    new code that sends the Cuda power-down command.
-4. **Absolute USB pointer.** QEMU's `usb-tablet` is not driven even with the
+3. **Absolute USB pointer.** QEMU's `usb-tablet` is not driven even with the
    kernel patch; QEMUTablet over virtio covers this.
-5. **mac99.** The New World machine type does not boot to the desktop, so
+4. **mac99.** The New World machine type does not boot to the desktop, so
    anything that only exists there (the PMU, the `sungem` NIC, booting an
    installer disc as a CD) is out of reach. The kernel patch does not
    change mac99's interrupt path.
-6. **Scrolling.** Not possible as real events; only a key mapping could
+5. **Scrolling.** Not possible as real events; only a key mapping could
    approximate it.
-7. **Paravirtual disk.** Useful only for secondary volumes.
-8. **Host integration** beyond the network: shared folders, clipboard.
+6. **Paravirtual disk.** Useful only for secondary volumes.
+7. **Host integration** beyond the network: shared folders, clipboard.
+8. **Sound input, and sound through other devices.** QEMUES1370 plays
+   only; nothing records, and AC97, HDA and virtio-sound have no driver.
 
 Licensed under the MIT License; see [LICENSE](LICENSE).

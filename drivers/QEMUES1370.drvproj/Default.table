@@ -1,0 +1,16 @@
+"Title" = "QEMU ES1370 sound output (-device ES1370)";
+"Family" = "Audio";
+"Location" = "";
+"Instance" = "0";
+"Version" = "1.0";
+"Driver Name" = "QEMUES1370";
+"Class Names" = "QEMUES1370";
+"Server Name" = "QEMUES1370";
+"Matching" = "pci1274,5000";
+"Poll Interval" = "10";
+"Lookahead" = "80";
+"Initial Attenuation" = "0";
+"Drain Time" = "500";
+"Keep CPU Awake" = "Auto";
+"Debug Level" = "1";
+"Probe Only" = "No";
