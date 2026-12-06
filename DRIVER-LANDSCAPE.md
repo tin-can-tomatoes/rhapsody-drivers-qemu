@@ -46,7 +46,7 @@ ships with QEMU itself.
 | Other PCI SCSI | e.g. `lsi53c895a` | built-in Symbios driver | Stock | *Untested* | Expected to be stopped by the PCI interrupt problem. |
 | Serial ports | ESCC | PPCSerialPort | Stock | *Untested* | |
 | Open Firmware variables (NVRAM) | mac-io NVRAM | kernel, `nvram` | Stock | **Limited** | `boot-args` set with `-prom-env` reach the kernel. Writing from the guest is untested. |
-| Host file sharing, clipboard, guest agent | `virtio-9p`, `virtio-serial`, and so on | none | — | **GAP** (workaround) | No driver. With QEMUVirtioNet, ftp and telnet through forwarded ports cover file transfer; without a network, a driver disk (see the README). |
+| Host file sharing, clipboard, guest agent | `virtio-9p`, `virtio-serial`, and so on | none | — | **GAP** (workaround) | No driver. With QEMUVirtioNet, ftp and telnet through forwarded ports cover file transfer; without a network, a driver disk (see the README). `tools/rhap-add-drivers.py` installs driver bundles into a disk image from the host before the guest ever boots. |
 
 ## What this repository adds
 

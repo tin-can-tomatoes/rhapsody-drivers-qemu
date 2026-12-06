@@ -29,6 +29,9 @@ this OS (virtio-blk next).
 | QEMUVirtioNet 1.0 | `virtio-net-pci` (modern, `disable-legacy=on`) | Works under QEMU 8.2 with user-mode networking: BOOTP, ping, telnet, ftp at 7–9 MB/s. Tap/bridged networking and the transitional device ID untested. |
 | QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
 
+For every emulated device, the driver behind it and the remaining gaps, see
+`DRIVER-LANDSCAPE.md`.
+
 Everything here was tested only under QEMU 8.2 on a Linux host, with input
 injected through QMP. These are drivers for emulated devices; none of them
 does anything on a real Mac (QEMUIdle stays inactive unless the device tree
@@ -275,6 +278,104 @@ the build directory pb_makefiles chooses. The `compat/` headers in each
 effect only after a restart (the first loaded copy stays loaded).
 
 ### Installing the drivers
+There are two ways: from the host, into the disk image before it is
+booted, or inside the running guest.
+
+#### From the host, without booting: `tools/rhap-add-drivers.py`
+`tools/rhap-add-drivers.py` writes driver bundles directly into the
+Rhapsody file system of a raw disk image (or of a disk attached to a Linux
+host, `/dev/sdX`). The drivers are then loaded from the image's very first
+boot, including the first boot of a fresh installation into the Setup
+Assistant. It needs Python 3 (standard library only) and no guest.
+
+    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar
+    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar --write
+    tools/rhap-add-drivers.py rhapsody.img --list
+    tools/rhap-add-drivers.py rhapsody.img --remove QEMUIdle --write
+    tools/rhap-add-drivers.py rhapsody.img --undo rhapsody.img.rhap-add-drivers-DATE.undo
+
+The first command only prints the plan; `--write` applies it. The tool does
+what `install-qemu-drivers.sh` does in the guest: each bundle goes to
+`/private/Drivers/ppc/NAME.config` (root/wheel, directories 555, files
+444), replacing a different bundle of that name, and the line
+`    driverLoader D=NAME` is added after the `SCSIServer` line of
+`/etc/startup/0700_Devices` (the same file as the script produces, given
+the bundles in the same order). A bundle that is already installed and
+identical, and a line that is already there, are left alone, so running it
+twice changes nothing. `--remove NAME` takes the bundle and its line out;
+`--no-boot-line` installs the files only. Any bundle tar with one
+`NAME.config` directory holding `Default.table` and `NAME_reloc` works,
+for example `PPCSnapper-bundle.tar` from rhapsody-drivers-mdd (whose own
+package puts its line after the Burgundy block instead).
+
+It refuses, without writing anything, when: the image is not raw (convert
+qcow2 first: `qemu-img convert -O raw disk.qcow2 disk.img`); there is not
+exactly one `Apple_Rhapsody_UFS` partition; the image is shorter than its
+partition map says; the file system is not marked clean (shut the guest
+down cleanly, or run `fsck -y` in it); the superblock has unexpected values;
+a cylinder group's counts do not match its bitmaps; the space would cut
+into the file system's minfree reserve; a bundle tar has an unexpected
+layout (links, special files, several top-level entries, no `NAME_reloc`);
+or the image is open in QEMU (it takes the same file lock QEMU does).
+
+Before writing, it saves every block it will change to an undo file next
+to the image (6–80 KB for the three QEMU bundles in the tests; for a device, in the
+current directory; `--undo-file` chooses the place). `--undo` checks that
+those blocks still hold what the tool wrote, puts the saved contents back
+and reads them back; the image is then byte-identical to before. Writes go
+in this order, each flushed before the next: the superblock marked not
+clean; cylinder groups; new data and directory blocks; new inodes; existing
+directory blocks; existing inodes (parent directory, the startup file
+switched to its new blocks, removed inodes cleared); the summary area; the
+superblock with the new totals, marked clean. Freed blocks are never reused
+in the same run. An interrupted run therefore leaves a file system marked
+not clean that Rhapsody's fsck repairs: interrupting a test run after the
+directory blocks needed one `fsck -y`; interrupting it after the new inodes
+but before the directory entries made fsck move the new bundles to
+`lost+found`, and this fsck then needed a second `fsck -y` for the parent
+directory's link count.
+
+The UFS writer covers what the job needs and no more: inode, block and
+fragment allocation in the cylinder groups; files with direct blocks and
+one indirect block (up to 4 MB + 48 KB with 4 KB blocks); creating
+directories, adding and removing entries, growing a directory (in place or
+by moving it); rewriting a file into new blocks; removing a bundle tree.
+For every cylinder group it changes it recomputes the counts, fragment
+summary, rotational tables and cluster map and summary from the bitmaps
+the way fsck's phase 5 does, then updates the summary area and the
+superblock totals and time. It does not write files that need double
+indirect blocks, does not handle the 4.2BSD inode or rotational-table
+formats, and does not touch HFS volumes.
+
+How it was verified (Rhapsody's own fsck, QEMU 8.2, Linux host), on copies
+of a clean post-install image (8 GB) and of an installed system with a
+different disk geometry (4 GB):
+- after installing the three QEMU bundles, a single-user boot ran
+  `/sbin/fsck -n -f /dev/rhd0a` on the read-only root (`-f` is needed:
+  this fsck skips a clean file system even with `-n`). It went through
+  phases 1–5 with no messages, for example
+  `(1698 frags, 1938415 blocks, 0.0% fragmentation)`, 15 more files than
+  before;
+- every installed file was read back with a separate UFS reader and
+  matched the tar in bytes, size, mode, owner and block count;
+- the first normal boot of the patched clean image loaded all three drivers
+  (their probe messages in the boot log), en0 got 10.0.2.15 by BOOTP, and
+  a QMP absolute click on the Setup Assistant's arrow moved the pointer
+  there and turned the page;
+- a second run changed nothing; `--undo` gave an image byte-identical to
+  the unpatched copy; `--remove` restored `0700_Devices` byte for byte and
+  the free counts exactly, and fsck was clean;
+- a stress run (a 300 KB file, a 70-entry directory, files at the 12-block
+  boundary, an empty file, 12 more bundles so that `/private/Drivers/ppc`
+  had to grow, `PPCSnapper-bundle.tar`), then a replacement and seven
+  removals: fsck clean; a directory grown in place: fsck clean;
+- the refusals above were each tried and left the image unchanged; the
+  block-device path was tried on a Linux loop device.
+
+Not tried: a real disk attached to a Linux machine, and hosts other than
+Linux.
+
+#### Inside the guest
 Without a network yet (the usual case):
 1. On the host, put the release's three `*-bundle.tar` files (and
    optionally its `install-qemu-drivers.sh`) in one directory and run
@@ -487,6 +588,7 @@ server … press 'c'". Press `c`.
 | `scripts/rhapsody-qemu.sh` | host launcher with the recommended configuration; finds `qemu_vga.ndrv` or falls back to 8-bit colour |
 | `scripts/make-driver-disk.sh` | builds a raw disk carrying the bundles and the installer, for a guest without network |
 | `tools/tn.py` | minimal scriptable telnet client: logs in through the forwarded telnet port, runs one command, prints the session |
+| `tools/rhap-add-drivers.py` | installs driver bundles into a raw Rhapsody disk image from the host, without booting it (see "Installing the drivers") |
 | `tools/ftpget.py` | FTP throughput test through the forwarded ftp port (active mode over QEMU's user networking); used for the figures above |
 
 ## Related repositories
