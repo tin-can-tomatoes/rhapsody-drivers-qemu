@@ -25,9 +25,10 @@ the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
 
 Also here: `VIRTIO-NOTES.md`, an implementer's guide to virtio drivers on
 this OS (virtio-blk next), and `KERNEL-PATCHES.md` with
-`tools/rhap-qemu-kernel.py`: two optional kernel patches for QEMU images
-that make PCI interrupts work on g3beige and give correct guest time without
-`-icount` (see "Two ways to run it" below).
+`tools/rhap-qemu-kernel.py`: three optional kernel patches for QEMU images
+that make PCI interrupts work on g3beige, give correct guest time without
+`-icount`, and keep QEMU's (correct) clock at boot instead of the disk's
+last-write time (see "Two ways to run it" below).
 
 ## Status
 
@@ -38,7 +39,7 @@ that make PCI interrupts work on g3beige and give correct guest time without
 | QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
 | QEMUES1370 1.0 | `ES1370` (PCI, I/O BAR) | Works under QEMU 8.2 with the `wav` audio backend (recorded and analysed on the host): tones at the right frequency and level, correct channels, bit-exact data, 90 s with no gap on both kernels, system beep, `SNDSetVolume` in 2 dB steps. **Not yet heard through a real audio backend.** On the stock kernel it keeps QEMUIdle from napping while sound plays (a full host core); sounds over about 100 s can lose their end there. |
 | QEMUPower 1.0 | none (the Cuda's restart command) | Works under QEMU 8.2 on the stock and the patched kernel: guest `reboot` came back 15 times out of 15 (0 of 5 without it); `halt` ends QEMU with or without it. |
-| Kernel patches (`tools/rhap-qemu-kernel.py`) | `heathrow-levels`, `timebase-of` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak; byte-identical after undo. See `KERNEL-PATCHES.md`. |
+| Kernel patches (`tools/rhap-qemu-kernel.py`) | `heathrow-levels`, `timebase-of`, `rtc-trust` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak, and with `rtc-trust` the host's date at boot from a disk a year old; byte-identical after undo. See `KERNEL-PATCHES.md`. |
 
 For every emulated device, the driver behind it and the remaining gaps, see
 `DRIVER-LANDSCAPE.md`.
@@ -78,7 +79,7 @@ The release holds one tar per driver (`QEMUTablet-bundle.tar`,
 
        scripts/rhapsody-qemu.sh DISK
 
-2. **Patched kernel**: apply the two QEMU kernel patches to the image from
+2. **Patched kernel**: apply the QEMU kernel patches to the image from
    the host, install the DEC 21143 table in the guest once, and run without
    `-icount`, with QEMU's `tulip` NIC driven by the stock DEC21x4 driver and a
    USB keyboard. QEMUTablet (pointer) and QEMUIdle are still used; the stock
@@ -94,6 +95,11 @@ The release holds one tar per driver (`QEMUTablet-bundle.tar`,
 
    `tools/rhap-qemu-kernel.py rhapsody.img undo all --write` puts the
    kernel back; the image was byte-identical afterwards in the tests.
+   `all` includes the third patch, `rtc-trust` (the host's date at boot;
+   see "Date/time" below). It needs no QEMU option and is independent of
+   the other two, so it can also be applied alone to an image run on the
+   stock-kernel layout:
+   `tools/rhap-qemu-kernel.py rhapsody.img apply rtc-trust --write`.
 
 ## Recommended command line (stock kernel)
 
@@ -285,15 +291,16 @@ Findings:
   keeps the BAT registers the kernel set, OpenBIOS never writes BATs, and
   the firmware dies at once (the CPU loops at address 0x4). Fixed by
   **QEMUPower**.
-- **Date/time**: `WARNING: preposterous time in Real Time Clock` at every
-  boot, with `-rtc base=2000-06-01`, `2020-06-01` or the default alike.
-  The kernel then takes the date from the root file system's last-write
-  time (for example "Dec 10 2025"). Not fixed. A QEMU trace shows the
-  kernel asking the Cuda for the time and QEMU answering correctly; the
-  kernel reads it asynchronously and its boot-time check still sees a time
-  before 1971. The exact ordering was not pinned down (KERNEL-PATCHES.md).
-  Workaround: set the date once per boot, by hand or with `ntpdate` once
-  the network is up.
+- **Date/time**: `WARNING: preposterous time in Real Time Clock` at boot
+  whenever the root file system was last written more than 90 days before
+  (or after) QEMU's clock, which is the case for any factory or golden
+  image; with `-rtc base=2000-06-01` it appears too. The kernel then takes
+  the date from the file system and writes it back to QEMU's Cuda clock,
+  so the wrong date also survives a warm restart. QEMU's answer is right;
+  it is the kernel's 90-day rule in `_inittodr` (KERNEL-PATCHES.md). Fixed
+  by the optional `rtc-trust` kernel patch. Without it: set the date after
+  boot; the next boot of the same image is then right (the file system
+  time is recent).
 - **Sound**: g3beige has no sound device; `PPCAwacs` and `drvPPCBurgundy`
   report `No Such Device`. QEMU 8.2 offers PCI `ES1370`, `AC97`,
   `intel-hda`/`ich9-intel-hda` and `virtio-sound-pci`; ISA `sb16`,
@@ -691,7 +698,7 @@ server … press 'c'". Press `c`.
   node), on kernel-190.1 (eight Cuda-code words checked), when AppleCuda
   is the kernel's power controller and the VIA's direction register reads
   as the Cuda's. It logs the Cuda clock against the kernel clock once at
-  load.
+  load, and whether the kernel has the `rtc-trust` patch.
 - **Measured**: with QEMUIdle, QEMUTablet and the network driver loaded,
   guest `reboot` came back 15 times out of 15 (rig A 10, rig B 5, three
   of them with QEMUES1370 and `-device ES1370`; 13 with the released
@@ -721,9 +728,11 @@ server … press 'c'". Press `c`.
   wheel clicks into arrow or page keys through `-keyboardEvent:...`,
   which needs keymap-correct char codes. It was not attempted; scrolling
   was out of scope for this work.
-- **Real-time clock** at boot: cause described above and in
-  KERNEL-PATCHES.md; not patched. **`halt`**: works; the rare long wait in
-  `proc_shutdown` was not investigated.
+- **Real-time clock** at boot on the stock kernel: a loadable driver
+  cannot repair it (by the time drivers load the kernel has already
+  written the disk's date into QEMU's clock); the `rtc-trust` kernel
+  patch does. **`halt`**: works; the rare long wait in `proc_shutdown`
+  was not investigated.
 - **Sound** beyond QEMUES1370: no recording; no AC97, HDA or
   virtio-sound driver; a real audio backend not yet tried.
 - **Unverified**:
@@ -742,7 +751,7 @@ server … press 'c'". Press `c`.
 |---|---|
 | `README.md` | this file |
 | `VIRTIO-NOTES.md` | guide to writing virtio drivers for this OS (verified vs spec-only statements marked) |
-| `KERNEL-PATCHES.md` | the two optional QEMU kernel patches: what they change, why, measurements, the tool |
+| `KERNEL-PATCHES.md` | the three optional QEMU kernel patches: what they change, why, measurements, the tool |
 | `tools/rhap-qemu-kernel.py` | applies and removes the kernel patches on a raw disk image from the host (dry run unless `--write`) |
 | `guest/install-dec21143.sh` | optional guest step for the patched kernel: lets the stock DEC21x4 driver bind to QEMU's `tulip` |
 | `drivers/*.drvproj` | driver sources (`gnumake` in the guest) |

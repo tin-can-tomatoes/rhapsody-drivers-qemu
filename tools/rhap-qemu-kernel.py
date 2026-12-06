@@ -77,6 +77,20 @@ PATCHES = [
             site(0x13f830, 0x3B600000, 0x63790000, "'cy\\0\\0'"),
         ],
     },
+    {
+        "name": "rtc-trust",
+        "title": "keep the Cuda (QEMU host) clock at boot instead of the file system's time",
+        "sites": [
+            # _inittodr: when the clock read from the Cuda is more than 2 days
+            # from the root file system's time, the stock code tests "after
+            # 1971" (unsigned), then calls a difference over 90 days
+            # "preposterous", sets the time from the file system and writes
+            # it back to the Cuda.  Patched: a signed test, and a clock after
+            # 1971 is kept silently (0xb579c is the function's normal exit).
+            site(0x0b5714, 0x7C804840, 0x7C804800, "cmpw cr1,r0,r9   (signed: a clock before 1970 is not trusted)"),
+            site(0x0b5718, 0x41850010, 0x41850084, "bt cr1.gt,0xb579c (clock after 1971: keep it, return)"),
+        ],
+    },
 ]
 
 # Sites of the MDD patches in rhapsody-patcher-common core.c (file offsets),

@@ -48,7 +48,7 @@ ships with QEMU itself.
 | **Sound output** | `ES1370` | **QEMUES1370** | **This repository** | **NEW** | 44.1 kHz 16-bit stereo through IOAudio: system beep, SoundKit, volume. Polled, works on the stock kernel (keeps QEMUIdle from napping while playing there). Verified by recording with QEMU's `wav` backend; not yet through a real audio backend. No recording. |
 | Sound | `AC97`, `intel-hda`, `virtio-sound-pci` | none | — | **GAP** (low priority now) | No driver; QEMUES1370 covers playback. PPCAwacs and Burgundy find no device on g3beige. |
 | **Idle guest CPU use** | (virtual CPU halt) | **QEMUIdle** | **This repository** | **NEW** | Idle host CPU falls from 100 % of a core to 2–18 %. One inconclusive keyboard auto-repeat observation; see the README. |
-| Real-time clock | Cuda RTC | kernel | Stock | **GAP** | "Preposterous time in Real Time Clock" at every boot; the date is taken from the root file system instead. Set the date after boot, by hand or over the network. QEMU answers the kernel's time request correctly (traced); the kernel reads it asynchronously and its boot-time check still sees a time before 1971. Not patched. |
+| Real-time clock | Cuda RTC | kernel, `rtc-trust` patch | **This repository** | **NEW** (needs the kernel patch) | Stock: "preposterous time in Real Time Clock" whenever the disk was last written more than 90 days from QEMU's clock; the date is then taken from the disk (and written back into QEMU's clock). With `rtc-trust` the kernel keeps QEMU's clock: guest UTC within about 2 s of the host's. See [KERNEL-PATCHES.md](KERNEL-PATCHES.md). |
 | Power off | Cuda | kernel | Stock | **Works** | `halt` ends QEMU 23–27 s after the command (Cuda POWERDOWN). |
 | Restart | Cuda | **QEMUPower** | **This repository** | **NEW** | Stock: `reboot` (and QMP `system_reset`) leaves the CPU dead in the firmware, because QEMU's CPU reset keeps the kernel's BAT registers. QEMUPower clears them before the reset: 15 of 15 restarts came back. |
 | Paravirtual disk | `virtio-blk-pci`, `virtio-scsi-pci` | none | — | **GAP** (low priority) | Not written. Disk speed was not a bottleneck, and a loadable driver could not hold the boot volume. [VIRTIO-NOTES.md](VIRTIO-NOTES.md) describes what it would take. |
@@ -66,7 +66,7 @@ ships with QEMU itself.
 | **QEMUIdle** | an idle loop that spins | an idle guest no longer uses a whole host core |
 | **QEMUES1370** | no sound at all | system beep and application sound through `-device ES1370` |
 | **QEMUPower** | a restart that kills the firmware | `reboot` restarts the guest |
-| **`tools/rhap-qemu-kernel.py`** (`heathrow-levels`, `timebase-of`) | lost PCI interrupts; `-icount` for correct time | optional kernel patches for QEMU images: stock DEC network driver on `tulip`, stock USB keyboard and mouse, correct time at full speed. Applied from the host, dry run by default, undo restores the image byte for byte. |
+| **`tools/rhap-qemu-kernel.py`** (`heathrow-levels`, `timebase-of`, `rtc-trust`) | lost PCI interrupts; `-icount` for correct time; a wrong date at boot | optional kernel patches for QEMU images: stock DEC network driver on `tulip`, stock USB keyboard and mouse, correct time at full speed, the host's date at boot. Applied from the host, dry run by default, undo restores the image byte for byte. |
 | **`guest/install-dec21143.sh`** | a DEC table that omits QEMU's 21143 ID | lets the stock DEC21x4 driver bind to `tulip` (used with the kernel patch) |
 
 The display improvement comes from QEMU's own `qemu_vga.ndrv`, not from a
@@ -79,9 +79,9 @@ longer a gap for an image that carries the `heathrow-levels` kernel patch
 (see [KERNEL-PATCHES.md](KERNEL-PATCHES.md)). With the stock kernel they
 still are.
 
-1. **Real-time clock.** The date is wrong at every boot until set. QEMU's
-   answer is correct; the kernel's boot-time check runs into an ordering
-   problem with the asynchronous Cuda reply that was not pinned down.
+1. **Real-time clock on the stock kernel.** Without the `rtc-trust` patch
+   the date is wrong at boot whenever the disk image is more than 90 days
+   old; a loadable driver cannot repair this (see KERNEL-PATCHES.md).
 2. **Absolute USB pointer.** QEMU's `usb-tablet` is not driven even with the
    kernel patch; QEMUTablet over virtio covers this.
 3. **mac99.** The New World machine type does not boot to the desktop, so
