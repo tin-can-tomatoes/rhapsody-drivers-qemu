@@ -1,0 +1,500 @@
+# rhapsody-drivers-qemu
+
+Three loadable drivers that make Rhapsody 5.6 (Mac OS X Server 1.2v3,
+PowerPC) work better under QEMU, and measurements of how well the system
+runs there with QEMU's emulated devices as they are.
+
+This covers QEMU 8.2 (`qemu-system-ppc` from Ubuntu's package, 8.2.2) with
+the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
+(kernel-190.1). It has two parts:
+
+- **Phase 1:** what works with the emulated devices as they are, measured.
+- **Phase 2:** three new loadable DriverKit drivers, built in the guest
+  with Apple's tools and tested against the stock kernel:
+  - **QEMUTablet**: absolute pointer through `virtio-tablet-pci`. The host
+    and guest pointers stay in sync with no mouse grab.
+  - **QEMUVirtioNet**: Ethernet through `virtio-net-pci`. DHCP/BOOTP,
+    telnet and ftp work, at about 7–9 MB/s.
+  - **QEMUIdle**: an idle guest no longer keeps a host core at 100 %
+    (measured 100 % → 5–13 %).
+
+Also here: `VIRTIO-NOTES.md`, an implementer's guide to virtio drivers on
+this OS (virtio-blk next).
+
+## Status
+
+| Driver | Device | Status |
+|---|---|---|
+| QEMUTablet 1.0 | `virtio-tablet-pci` | Works under QEMU 8.2 with pointer input injected through QMP (`input-send-event`), checked with screenshots: tracking, clicks, double-clicks, log out and resolution changes. **Not yet used in an interactive QEMU window** (GTK, SDL, Cocoa or VNC). |
+| QEMUVirtioNet 1.0 | `virtio-net-pci` (modern, `disable-legacy=on`) | Works under QEMU 8.2 with user-mode networking: BOOTP, ping, telnet, ftp at 7–9 MB/s. Tap/bridged networking and the transitional device ID untested. |
+| QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
+
+Everything here was tested only under QEMU 8.2 on a Linux host, with input
+injected through QMP. These are drivers for emulated devices; none of them
+does anything on a real Mac (QEMUIdle stays inactive unless the device tree
+shows QEMU's OpenBIOS). All three **poll** their devices instead of using
+interrupts, because PCI interrupts do not work for this kernel on QEMU's
+PowerPC Mac machines: on g3beige they cause an interrupt storm that hangs
+the guest, and on mac99 they are never delivered (`VIRTIO-NOTES.md` §5).
+
+Every number below was measured in this work unless marked otherwise.
+Timings are host wall-clock seconds. They are single runs on a shared
+4-core host where other QEMU instances were running, so expect ±10 %.
+
+## Getting the drivers
+
+The drivers are built inside Rhapsody with Apple's Mac OS X Server 1.0
+developer tools, which most users will not have, so the built drivers are
+attached to this repository's releases rather than kept in the source tree.
+The release holds one tar per driver (`QEMUTablet-bundle.tar`,
+`QEMUVirtioNet-bundle.tar`, `QEMUIdle-bundle.tar`) and the guest installer
+`install-qemu-drivers.sh`. See "Installing the drivers" below.
+
+## Recommended command line
+
+`scripts/rhapsody-qemu.sh DISK [-s] [-g WxHxD] [-m MB] [-p PORTBASE] [-n] [-d gtk|sdl|vnc=:1|none] [-f NDRV] [-x ARGS] [--print]`
+runs (with `qemu_vga.ndrv` found in `DIR`):
+
+    qemu-system-ppc -L DIR \
+      -M g3beige -cpu g3 -m 256 -g 1024x768x32 -icount shift=auto \
+      -drive file=DISK,format=raw,if=ide,index=0 \
+      -device virtio-tablet-pci \
+      -nic none -netdev user,id=n0,hostfwd=tcp:127.0.0.1:10023-:23,hostfwd=tcp:127.0.0.1:10021-:21 \
+      -device virtio-net-pci,netdev=n0,disable-legacy=on,romfile= \
+      -prom-env 'boot-device=hd:6,\\:tbxi' -prom-env 'boot-args=-v' \
+      -display gtk
+
+`--print` shows the command line without starting QEMU. `-x` adds QEMU
+arguments (for example a second disk), `-n` leaves out the network. The
+QEMU binary can be changed with the `QEMU` environment variable.
+
+Why each part is there:
+
+| Option | Reason (evidence in Phase 1) |
+|---|---|
+| `-M g3beige -cpu g3` | The only machine type that boots the stock kernel to the desktop. mac99 either has an interrupt storm or loses interrupts. `-cpu 7400`, `750cx` and `7447` also boot (single user in 22 s). `-smp` cannot be used: g3beige supports one CPU. |
+| `-icount shift=auto` | Keeps the guest clock at real time **and** avoids the CPU-speed overflow, with the **unpatched** kernel. No kernel patch is needed. |
+| `-L DIR` | Lets QEMU find `qemu_vga.ndrv` (part of QEMU, not included here; see below). OpenBIOS attaches it and Rhapsody's NDRV shim runs it. This gives correct 16/32-bit colour and a resolution list in Monitors. |
+| `-g 1024x768x32` | The start-up mode. Any mode in the NDRV's list works. Without the NDRV only `x8` depths display correctly, so the script then starts at `800x600x8`. |
+| `virtio-tablet-pci` | Absolute pointer, so no grab and no "escape" key is needed. Needs **QEMUTablet**. The ADB mouse stays as a fallback. |
+| `virtio-net-pci,disable-legacy=on,romfile=` | Network. Needs **QEMUVirtioNet**. `romfile=` is required because Ubuntu's package lacks `efi-virtio.rom`. |
+| `-nic none` | Removes the default NIC (ne2k_pci), which has no driver and no ROM in this package. |
+
+**Display backends**: the seamless pointer comes from the absolute device.
+It should work with any backend that sends absolute coordinates: GTK, SDL,
+Cocoa, VNC (`-vnc :1`), and also headless through QMP
+`input-send-event`. Only the last was tested here. With GTK/SDL, QEMU
+does not grab the pointer when the active pointing device is absolute
+(`info mice` shows `* Mouse #3: QEMU Virtio Tablet (absolute)`).
+The `romfile=` options are needed only when the `efi-*.rom` files are
+missing. Nothing in this setup needs a patched QEMU.
+
+### `qemu_vga.ndrv` (QEMU's VGA driver for Mac OS)
+
+`qemu_vga.ndrv` is part of QEMU: it is `pc-bios/qemu_vga.ndrv` in the QEMU
+source tree, and many distributions install it with their QEMU package,
+next to QEMU's other firmware files. QEMU builds that include it need no
+extra option. Ubuntu's QEMU 8.2 package used for testing did **not** ship
+it. It is not included in this repository or its releases.
+
+The copy used for every NDRV measurement here was taken from the QEMU
+v8.2.0 source tree:
+
+    qemu_vga.ndrv  18752 bytes
+    SHA-256 d8697354bde8a7ac9e6fe3a5fbca03698de623e95433a59c248e8e09b882c6b8
+
+`rhapsody-qemu.sh` looks for it, in this order: the `-f` option or the
+`QEMU_VGA_NDRV` environment variable (the file itself, or a directory that
+holds it; the name must stay `qemu_vga.ndrv`, because QEMU looks it up by
+that name); a `firmware/` directory next to the script or one level up
+(ignored by Git); the data directories `qemu-system-ppc -L help` reports;
+`/usr/share/qemu`, `/usr/local/share/qemu`, `/opt/homebrew/share/qemu` and
+`/opt/local/share/qemu`. If it finds none, it still starts, at
+`800x600x8`, and prints a note: without the NDRV only 8-bit (256-colour)
+modes display correctly, thousands and millions of colours give a garbled
+desktop, and the resolution is whatever `-g` set.
+
+### Guest-side settings (one time, as root)
+- Copy the drivers in and register them (see "Installing the drivers").
+- Network boot delay: with a NIC present, the test image (a disk image of
+  an installed system, with its network settings from a different network)
+  waited at "Trying BPWHOAMI" and in AppleTalk start-up. Setting the
+  following in `/etc/hostconfig` reduced boot-to-login from 149 s to 98 s:
+  `HOSTNAME=rhapsody` and `ROUTER=10.0.2.2` (this also adds the default
+  route, which BOOTP alone does not). Also setting `APPLETALK=-NO-`
+  brought it to 64.4 s, against 58 s with no NIC. Changing DNS and
+  `TIMESYNC` alone made no difference (150 s). For DNS, QEMU's user-mode
+  network answers at 10.0.2.3: `niutil -createprop .
+  /locations/resolver nameserver 10.0.2.3`. The test image pointed at a
+  name server on another network.
+- Remote login: telnet and ftp are commented out in `/etc/inetd.conf` as
+  shipped. Remove the `#` from the `telnet` and `ftp` lines. root cannot
+  log in over telnet, and ftp refuses root (`/etc/ftpusers`), so use a
+  normal user.
+
+## Phase 1: what works without new code
+
+### Speed and timekeeping
+
+| Configuration (800x600x8, no NIC) | Single-user prompt | Login window | Guest `sleep 60` takes (host) | awk loop (1 M iter.), host seconds |
+|---|---|---|---|---|
+| stock kernel, no `-icount` | hangs at `hc0: device detected` (reported by earlier work, not re-run) | – | – | – |
+| stock kernel, `-icount shift=4` (older launch scripts) | 19.9 s | 74.3 s | **101 s** (guest clock 0.59× real time) | ≈2.1 |
+| `clock`-patched kernel, no `-icount` | 15.3–15.9 s | 33.8–37.4 s | **23 s** (guest clock **2.6× fast**) | ≈1.3 |
+| **stock kernel, `-icount shift=auto`** | 22.1–22.2 s | 57.0 s | **61.5 s** (correct; ~1.5 s is the measuring channel) | 1.5–1.8 |
+| recommended (patched kernel, auto, NDRV 1024x768x32, tablet, idle, no NIC) | – | 58.0 s | guest 61 s in 64.4 s, drivers loaded | 1.54 |
+| recommended + virtio-net (test image's network settings unchanged) | – | 149 s | | |
+| … + DNS 10.0.2.3, `TIMESYNC=-NO-` | – | 150 s (no effect) | | |
+| … + `HOSTNAME=rhapsody`, `ROUTER=10.0.2.2` | – | 97.9 s | | |
+| … + `APPLETALK=-NO-` | – | 64.4 s | | |
+
+The `clock` patch is the one applied by `rhap-mdd-patch` from
+[rhapsody-patcher-mdd-linux](https://github.com/tin-can-tomatoes/rhapsody-patcher-mdd-linux);
+it was written for real hardware and is not needed under QEMU (see below).
+The guest timings are guest-reported and were converted with the
+measured clock rate. The awk loop is `awk 'BEGIN{for(i=0;i<1000000;i++)s+=i*2}'`.
+
+Findings:
+- The `clock` patch does stop the hang without icount. But the kernel then
+  computes the bus frequency (21.86 MHz) from a measurement that is wrong
+  under TCG, and derives the timebase as bus/4 = 5.47 MHz. QEMU's g3beige
+  timebase is 16.6 MHz, so the guest clock runs about 3× fast: `sleep 10`
+  takes about 4 s, and timeouts and the clock are all affected. The chain
+  `DetermineClockSpeeds` → `powermac_info.bus_clock_rate_hz` →
+  `dec_clock_period` was read in the 1.2v3 disassembly.
+- With `-icount shift=auto` the kernel measures `BUS Frequency: 65849696 Hz`
+  (QEMU: 66 MHz) and `CPU Frequency: 888970896 Hz`. Time is right, and the
+  CPU is about 70–90 % as fast as with no icount (awk loop 1.5–1.8 s against
+  about 1.3 s). **This is the
+  recommended mode, and the clock patch is not needed for QEMU.**
+- `-icount shift=4` keeps time at 0.59× and is the slowest mode.
+- With the NDRV, boot to the login window takes the same 58 s as without.
+  A NIC adds startup-item waits (see guest-side settings).
+
+### Machines and CPUs
+- `-M g3beige`: works (all of the above).
+- `-M mac99,via=pmu` (default USB, PMU): the kernel calls the machine a
+  "Sawtooth class machine" and hangs right after `Registering:
+  /pci@f2000000` in an interrupt storm. The CPU spends all its time in
+  `_mpic_interrupt_initialize+0x66c`, called from `_set_priority_level`.
+- `-M mac99,usb=off` (cuda): reaches the single-user prompt. The second
+  ATA channel's interrupts go astray (`{MPIC INT 14}`, `hc1: interrupt
+  timeout`, `ATAPI Command 12 failed`), but the boot disk works.
+  Multi-user was not tested. The boot-device syntax is the same
+  (`hd:6,\\:tbxi`).
+- `-cpu 7400`, `750cx`, `7447` on g3beige: boot to single user (22.1 s
+  each, icount auto).
+- `-smp 2`: QEMU refuses ("max CPUs supported by machine 'g3beige' is 1").
+
+### Network with the stock drivers
+| Device | Result |
+|---|---|
+| `-device tulip,romfile=` (DEC 21143, 1011:0019), g3beige | The stock `DEC21x4Ethernet` table does not list `pci1011,19`. A copy of its table with the ID added (`DEC21143Q.config`, no `_reloc`) makes the **built-in** DEC21x4 class bind (`en0`, MAC read, MII link PASS). The first `ifconfig en0 up` then **hangs the guest in an interrupt storm**: QEMU models Heathrow inputs 20–28 as level-only; the kernel's Heathrow handler reads only the event registers (traced: `heathrow_read 0x20/0x10 = 0`, about 300,000 times in 0.3 s). |
+| tulip on `mac99,usb=off` | Binds and reports the link. QEMU's trace shows ARP going out, the reply arriving and `tulip_irq ... assert`, but the interrupt never reaches the driver: `ping` → "Host is down", Opkts 0. |
+| `sungem` / UniNEnet on mac99 | Not tested. The mac99 interrupt problems above affect any PCI NIC there. |
+| `pci-ohci` + `usb-tablet`, g3beige | `Registering: USBCMD [usb]` appears and boot is fine, but the tablet is never enumerated (QEMU `info usb`: `Device 0.0`, never given an address). The same PCI interrupt problem applies. |
+| **`virtio-net-pci` + QEMUVirtioNet** (new, polled) | Works: BOOTP address 10.0.2.15 at boot, ping, telnet, ftp. See Phase 2. |
+
+### Display
+- As shipped, the guest drives QEMU's std-VGA through the Open Firmware
+  framebuffer (`Registering: Display0 [QEMU,VGA]`).
+  - `-g 800x600x8`: correct (other 8-bit sizes were not tried).
+  - `-g 800x600x32`, `1024x768x16`, `1024x768x32`: **garbled**. The
+    desktop is drawn into a quarter or a half of the width with wrong
+    colours, so the WindowServer still renders at 8 bpp.
+  - Monitors' mode list without the NDRV was not checked.
+- **With `qemu_vga.ndrv` available to QEMU** (`-L` to its directory):
+  - 1024x768x32 renders correctly at the login window and on the desktop.
+  - Monitors → Colors & Resolution lists **256 / Thousands / Millions**
+    and **640x480, 800x600, 1024x768, 1280x768, …**.
+  - A change "will take effect when you log out". Switching 1024x768 →
+    800x600 was done this way and verified (the screen came back at
+    800x600).
+  - No errors or unresolved imports were logged. Drawing speed was not
+    measured.
+  - So a Bochs-VBE display driver is **not needed**, and none was
+    written.
+
+### Other integration points
+- **Idle host CPU**: 100 % of one core whenever the guest runs, idle or
+  not, in every mode. The idle loop `_idle_thread_continue` busy-polls
+  and its power hook `PMSetCpuState` is an empty stub. Fixed by
+  **QEMUIdle**.
+- **Shutdown/restart**: `reboot` restarts cleanly into a new boot.
+  `halt` stops at `syncing disks... Killing all processes` with QEMU
+  still running at 100 % CPU, and nothing powers off. Close QEMU after
+  that message (or use QMP `quit`). Not fixed.
+- **Date/time**: `WARNING: preposterous time in Real Time Clock` at every
+  boot, with `-rtc base=2000-06-01`, `2020-06-01` or the default alike.
+  The kernel then takes the date from the root file system's last-write
+  time (for example "Dec 10 2025"). The cause in the kernel's Cuda RTC
+  read path was not found, and this is not fixed. Workaround: set the
+  date once per boot, by hand or with `ntpdate` once the network is up.
+- **Sound**: g3beige has no sound device; `PPCAwacs` and `drvPPCBurgundy`
+  report `No Such Device`. QEMU 8.2 offers PCI `ES1370`, `AC97`,
+  `intel-hda`/`ich9-intel-hda` and `virtio-sound-pci`; ISA `sb16`,
+  `cs4231a`, `gus` and `adlib` (g3beige has no ISA bus); and `usb-audio`
+  (USB does not work, see above). An ES1370 or virtio-sound driver would
+  have to poll like the drivers here. Not built.
+- **Scroll wheel**: this OS has no wheel event. `NX_LASTEVENT` is 15 in
+  1.2v3's `bsd/dev/event.h`, and no event type or EventDriver method
+  carries wheel deltas. QEMUTablet reads `REL_WHEEL` but only counts it
+  (logged at Debug Level 2). A wheel-to-key mapping was not attempted (see
+  "Not done").
+
+## Phase 2: drivers built
+
+All three are DriverKit kernel servers (`*.config` bundles in
+`/private/Drivers/ppc`). They are built in the guest with the Mac OS X
+Server 1.0 developer tools (`cd X.drvproj && gnumake`) and loaded with
+`driverLoader D=X`. Each logs through IOLog with a fixed prefix, declines
+cleanly when its device is absent, and touches nothing it has not
+identified. All of them **poll**: PCI interrupts are unusable on these
+machines (see `VIRTIO-NOTES.md` §5).
+
+| | Source | Release asset |
+|---|---|---|
+| QEMUTablet | `drivers/QEMUTablet.drvproj` | `QEMUTablet-bundle.tar` |
+| QEMUVirtioNet | `drivers/QEMUVirtioNet.drvproj` | `QEMUVirtioNet-bundle.tar` |
+| QEMUIdle | `drivers/QEMUIdle.drvproj` | `QEMUIdle-bundle.tar` |
+| shared virtio 1.0 transport | `drivers/common/virtio_pci.[ch]` (a copy is in each project that uses it) | |
+
+**The copies of `virtio_pci.[ch]`**: QEMUTablet and QEMUVirtioNet each
+carry their own identical copy of `virtio_pci.c` and `virtio_pci.h` in
+their `.lksproj`. The copies are needed: Apple's project makefiles
+(pb_makefiles, `CFILES = virtio_pci.c`) build only sources inside the
+project directory, and this is the layout the released drivers were
+compiled from. `drivers/common/` is the reference copy; when you change
+the transport, copy it into both projects so that all three stay identical.
+
+### Rebuilding
+In the guest, with the Mac OS X Server 1.0 developer tools installed:
+copy `drivers/` over, `cd X.drvproj && gnumake`, and take `X.config` from
+the build directory pb_makefiles chooses. The `compat/` headers in each
+`.lksproj` supply headers that the 1.0 tools lack. A rebuilt module takes
+effect only after a restart (the first loaded copy stays loaded).
+
+### Installing the drivers
+Without a network yet (the usual case):
+1. On the host, put the release's three `*-bundle.tar` files (and
+   optionally its `install-qemu-drivers.sh`) in one directory and run
+   `scripts/make-driver-disk.sh qemu-drivers.img DIR`
+2. Boot single-user with that disk as the second IDE disk:
+   `scripts/rhapsody-qemu.sh DISK -s -x "-drive file=qemu-drivers.img,format=raw,if=ide,index=1"`
+3. In the guest:
+
+       /sbin/fsck -y
+       /sbin/mount -uw /
+       mkdir /tmp/q; cd /tmp/q
+       dd if=/dev/rhd1h bs=512 count=600 | tar xf -
+       sh install-qemu-drivers.sh
+       reboot
+
+If a GUI session shows the driver disk as "unreadable", click Ignore,
+never Initialize.
+
+`install-qemu-drivers.sh` unpacks the bundles into `/private/Drivers/ppc`
+(root/wheel, read-only, as `driverLoader` requires). It adds `driverLoader
+D=QEMUTablet`, `D=QEMUIdle` and `D=QEMUVirtioNet` after the SCSIServer line
+of `/etc/startup/0700_Devices`. Run with names to install only some of
+them. With a network, copy the tars and the script over with ftp
+instead and run the script as root in the directory that holds them.
+
+To remove one: delete its line from `0700_Devices` and its
+`/private/Drivers/ppc/X.config`, then restart. Do not use `kl_util -u/-d`.
+
+Testing: the released bundles were installed with exactly these steps and
+loaded at boot:
+- on a fresh copy of a **clean post-install image** (Setup Assistant on
+  first boot, no developer tools), using `make-driver-disk.sh`, the typed
+  commands above and then `rhapsody-qemu.sh` for the normal boot. All three
+  probed and attached, en0 got 10.0.2.15 by BOOTP, and the pointer and
+  clicks worked in the Setup Assistant at 1024x768x32. Idle host CPU was
+  2.2 %;
+- on an image with the developer tools installed;
+- an earlier build of the same three was also run on a second clean
+  post-install image, where `ping 10.0.2.2` worked and idle CPU was
+  4.6–5.6 %.
+
+One caveat for a fresh install: with a working network, the first boot
+waits at "Still searching for parent network administration (NetInfo)
+server … press 'c'". Press `c`.
+
+### QEMUTablet: seamless absolute pointer
+- **Device choice.**
+  - USB tablet: the stock USB stack never enumerates the device (PCI
+    interrupt problem).
+  - ADB: QEMU's ADB mouse is relative only.
+  - `virtio-tablet-pci`: needs only memory-mapped registers and a ring
+    the driver can poll, so it is independent of the broken interrupt
+    paths. This is the device used.
+- **How it works.**
+  - It is an `IOEventSource` subclass, the class the ADB mouse source
+    uses. It registers with the kernel's event driver
+    (`+registerEventSource:`) and posts `-absolutePointerEvent:at:
+    inProximity:`. That method is present in the 1.2v3 kernel; it moves
+    the cursor and generates button events.
+  - Device coordinates (0..32767 from ABS_INFO) are scaled to the screen
+    area on every report, so resolution changes are followed.
+  - `-workspaceBounds` is always 0..0 because of a `<`/`>` bug in
+    `-[EventDriver evSetScreen:]`, found in both Darwin 0.3 source and the
+    1.2v3 binary. The driver therefore takes the union of the event
+    driver's per-screen rectangles. It reads them at offsets verified in
+    the 1.2v3 disassembly, guarded by a class-name and sanity check.
+  - Log out and resolution changes detach all event sources. The driver
+    re-attaches itself when its owner disappears.
+  - Left and right buttons map to EV_LB and EV_RB. The middle button maps
+    to right (table key `"Middle Button Is Right"`).
+- **Verified** (headless, QMP `input-send-event`, screenshots):
+  - centre (16384,16384) → cursor at 400,300 at 800x600 and at 512,384 at
+    1024x768;
+  - corners → 0,0 and 799,599 / 1023,0;
+  - clicks focused text fields, pressed buttons and menus, and
+    double-clicks opened a disk icon and launched Preferences.app (the
+    Monitors test above was driven entirely through the tablet);
+  - log out with no mode change: the event driver kept the source, and the
+    pointer tracked at the next login window with the final build;
+  - mode change (Monitors: 1024x768 Millions → 800x600 Thousands, then log
+    out): the event driver dropped the source. With the previous build
+    (retry every 6th report) the driver logged `re-attached to the event
+    driver (1)` and `workspace is 0..800 x 0..600`, and the pointer
+    tracked again. The final build retries on every report;
+  - on the clean install: the pointer tracked and clicks worked in the
+    Setup Assistant at 1024x768x32 (final build).
+- **Table keys**: `"Poll Interval"` (ms, default 10), `"Debug Level"`
+  (2 logs each posted position), `"Middle Button Is Right"`, `"Dump Device
+  Tree"` (diagnostic, used only when the probe gets a non-PCI
+  description).
+- **No scrolling.** Rhapsody has no scroll-wheel event type: there is no
+  event, and no event-driver method, that carries wheel movement. So no
+  scrolling support is provided; QEMUTablet only counts wheel clicks and
+  logs them at Debug Level 2.
+- **Limits**:
+  - one tablet;
+  - no wheel (the OS has none);
+  - no pressure or proximity;
+  - not watched in an interactive GTK/SDL window here; behaviour there
+    (no grab, pointer leaving the window) follows from QEMU's
+    absolute-device handling but **was not observed**;
+  - up to one poll interval (10 ms) of added latency;
+  - the per-screen-table offsets are specific to kernel-190.1. On another
+    kernel the guard makes the pointer stay still rather than fault.
+
+### QEMUVirtioNet: network
+- **How it works.**
+  - It is an `IOEthernet` subclass modelled on Darwin 0.3's DEC 2104x
+    driver.
+  - It drives a virtio 1.0 device: modern ID 1041, or transitional 1000
+    through its modern capabilities (the transitional case is untested).
+  - Features: only MAC and VERSION_1, no offloads.
+  - Two 64-entry queues. Frames are copied through wired 2 KB bounce
+    buffers.
+  - The rings are polled every 5 ms from the I/O thread's timeout and on
+    every transmit.
+- **Measured** (host ⇄ guest over QEMU user networking, 20 MB file,
+  active-mode FTP with `tools/ftpget.py`):
+  - clock-patched / no icount: 8.57 MB/s download from the guest,
+    7.81 MB/s upload;
+  - `-icount shift=auto`: 7.02 / 8.89 MB/s;
+  - ping to 10.0.2.2: 2.6–45 ms, average 15–24 ms;
+  - telnet login as a normal user works; BOOTP at boot works;
+  - no errors in `netstat -in`.
+- **Table keys**: `"Poll Interval"` (ms, default 5), `"Debug Level"`.
+- **Limits**:
+  - one adapter;
+  - no interrupt-driven mode;
+  - promiscuous mode is a driver flag only (QEMU delivers everything
+    anyway);
+  - no multicast filter programming (unwanted multicast is dropped in
+    the driver);
+  - latency is bounded by the poll interval and the kernel tick;
+  - not tested with tap/bridged networking or the transitional device ID.
+
+### QEMUIdle: idle nap
+- **How it works.**
+  - It starts one kernel thread at priority 0. When that thread gets the
+    CPU, it applies the idle loop's own "anything runnable?" test with
+    interrupts off (reading the same kernel variables, whose instruction
+    encodings it checks first).
+  - If nothing is runnable, it sets HID0[NAP] and MSR[POW] in the same
+    `mtmsr` that re-enables interrupts. QEMU then halts the virtual CPU
+    until the next interrupt. Linux uses the same technique on 6xx/7xx.
+  - Afterwards it calls `thread_block()`.
+  - It engages only if a `QEMU,…` node is in the device tree (OpenBIOS
+    reports "OpenFirmware 3", so the firmware name cannot be used) and
+    the kernel is kernel-190.1.
+- **Measured** (host CPU of the QEMU process):
+
+  | | Before | After |
+  |---|---|---|
+  | single user, clock-patched, transfer-disk loop polling every 2 s | 101 % | 16–18 % |
+  | login window, icount auto | – | 12.5 % |
+  | clean install, Setup Assistant | – | 2.2 % (final build), 4.6–5.6 % (earlier build) |
+
+  Without the module it is 100 % in all modes. A CPU-bound awk loop took
+  the same time with and without it (4.72 s vs 4.80 s guest time, same
+  boot). An earlier version without the runnable test slowed it to
+  9.1 s and was discarded.
+- **Limits**:
+  - the thread shows as busy in per-thread CPU accounting;
+  - wake-up latency is up to one interrupt (10 ms tick) when a thread
+    becomes runnable from a non-interrupt source (rare);
+  - QEMU 7450-family CPU models (`-cpu 7447`) were not checked for nap
+    support;
+  - keyboard: at the login window, keys typed through QMP gave one
+    auto-repeat ("eee") in 234 keystrokes with QEMUIdle running, and none
+    in 156 without it. That is not conclusive, and was not seen with a
+    real keyboard because none was available here. If keys repeat,
+    remove the `D=QEMUIdle` line from `0700_Devices`.
+
+## Not done, and what next
+- **virtio-blk**: not built. Disk throughput did not show up as a
+  bottleneck in any measurement here, and a loadable driver cannot hold
+  the boot volume (BootX and root-device selection; see
+  `VIRTIO-NOTES.md` §7). It would serve secondary volumes only. The notes
+  give the request format and the OS hooks.
+- **Fixing PCI interrupts** (a kernel patch so the Heathrow handler also
+  reads the level register) would let interrupt-driven drivers work,
+  including the stock DEC21x4 on `tulip` and stock USB with
+  `usb-tablet`. It is the most valuable next step for wider device
+  support; the evidence and the location are in §5 of the notes. Not
+  attempted: it means patching the kernel binary.
+- **Wheel**: there are no wheel events. The least-bad mapping would turn
+  wheel clicks into arrow or page keys through `-keyboardEvent:...`,
+  which needs keymap-correct char codes. It was not attempted; scrolling
+  was out of scope for this work.
+- **Real-time clock** at boot, and **`halt` power-off**: both
+  investigated only as far as described above.
+- **ES1370 / virtio-sound** audio driver: not started.
+- **Unverified**:
+  - the interactive GTK/SDL/VNC pointer behaviour (only QMP was
+    available here);
+  - mac99 multi-user;
+  - sungem;
+  - the transitional virtio-net ID;
+  - tap networking;
+  - long-run stability (test runs here lasted up to about 30 minutes);
+  - display drawing speed.
+
+## Files
+| Path | What |
+|---|---|
+| `README.md` | this file |
+| `VIRTIO-NOTES.md` | guide to writing virtio drivers for this OS (verified vs spec-only statements marked) |
+| `drivers/*.drvproj` | driver sources (`gnumake` in the guest) |
+| `drivers/common/virtio_pci.[ch]` | the shared virtio 1.0 transport (reference copy; see above) |
+| `guest/install-qemu-drivers.sh` | guest-side installer (bundles → `/private/Drivers/ppc`, boot hook); also a release asset |
+| `scripts/rhapsody-qemu.sh` | host launcher with the recommended configuration; finds `qemu_vga.ndrv` or falls back to 8-bit colour |
+| `scripts/make-driver-disk.sh` | builds a raw disk carrying the bundles and the installer, for a guest without network |
+| `tools/tn.py` | minimal scriptable telnet client: logs in through the forwarded telnet port, runs one command, prints the session |
+| `tools/ftpget.py` | FTP throughput test through the forwarded ftp port (active mode over QEMU's user networking); used for the figures above |
+
+## Related repositories
+
+- [rhapsody-drivers-mdd](https://github.com/tin-can-tomatoes/rhapsody-drivers-mdd):
+  drivers for real hardware (Power Mac G4 MDD);
+- [rhapsody-patcher-mdd-linux](https://github.com/tin-can-tomatoes/rhapsody-patcher-mdd-linux):
+  `rhap-mdd-patch`, including the `clock` kernel patch mentioned above
+  (not needed under QEMU).
+
+No licence has been chosen for this code yet.

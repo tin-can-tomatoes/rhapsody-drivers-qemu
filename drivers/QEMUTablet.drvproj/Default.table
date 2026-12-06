@@ -1,0 +1,12 @@
+"Title" = "QEMU virtio tablet (absolute pointer)";
+"Family" = "Other";
+"Location" = "";
+"Instance" = "0";
+"Version" = "1.0";
+"Driver Name" = "QEMUTablet";
+"Class Names" = "QEMUTablet";
+"Server Name" = "QEMUTablet";
+"Matching" = "pci1af4,1052";
+"Poll Interval" = "10";
+"Debug Level" = "1";
+"Middle Button Is Right" = "Yes";

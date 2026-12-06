@@ -1,0 +1,25 @@
+# Build products (the drivers are built inside Rhapsody; binaries go in the release)
+drivers/*.drvproj/*.config/
+drivers/*.drvproj/obj/
+drivers/*.drvproj/sym/
+drivers/*.drvproj/*.lksproj/obj/
+drivers/*.drvproj/*.lksproj/sym/
+*.o
+*.ofile
+*_reloc
+*_reloc.unstripped
+
+# Release assets, if copied here
+*.tar
+
+# QEMU's qemu_vga.ndrv is not distributed here; a copy you put next to the
+# launcher for your own use stays out of Git
+firmware/
+scripts/firmware/
+*.ndrv
+
+# Disk images (guest disks, driver disks)
+*.img
+*.qcow2
+
+__pycache__/

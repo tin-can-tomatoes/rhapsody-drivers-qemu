@@ -1,0 +1,137 @@
+#!/bin/sh
+# rhapsody-qemu.sh - run Rhapsody 5.6 / Mac OS X Server 1.2v3 under QEMU
+# (qemu-system-ppc 8.2) with the configuration measured best in README.md.
+#
+#   rhapsody-qemu.sh DISK [options]
+#
+#   DISK              the Rhapsody disk image (raw, or qcow2 if named *.qcow2)
+#   -s                single-user boot ("-v -s")
+#   -g WxHxD          initial mode; default 1024x768x32 with qemu_vga.ndrv,
+#                     800x600x8 without it
+#   -m MB             guest RAM, default 256
+#   -p PORTBASE       forward host 127.0.0.1:PORTBASE+23 -> guest telnet (23)
+#                     and PORTBASE+21 -> guest ftp (21); default 10000, i.e.
+#                     telnet on 10023, ftp on 10021 (enable them in the guest's
+#                     /etc/inetd.conf first; see README)
+#   -n                no network device
+#   -d DISPLAY        QEMU -display value, default gtk (sdl, cocoa, vnc=:1, none)
+#   -f NDRV           qemu_vga.ndrv to use: the file, or a directory holding it
+#                     (also taken from the QEMU_VGA_NDRV environment variable)
+#   -x ARGS           extra QEMU arguments (quoted; split at spaces)
+#   --print           print the QEMU command line instead of running it
+#
+#   Environment: QEMU (default qemu-system-ppc), QEMU_VGA_NDRV (as -f).
+#
+# What it sets up and why (details in README.md):
+#   -M g3beige -cpu g3   the only machine where the stock 1.2v3 kernel boots
+#                        to the desktop under QEMU 8.2
+#   -icount shift=auto   guest clock runs at real time; without it the stock
+#                        kernel overflows its CPU-speed test and hangs, and the
+#                        "clock" kernel patch alone makes guest time ~2.6x fast
+#   qemu_vga.ndrv        QEMU's VGA driver for Mac OS, handed to OpenBIOS:
+#                        thousands / millions of colours and a resolution list
+#                        in Monitors.  Not part of this repository; the script
+#                        looks for it (see find_ndrv below) and, if it is not
+#                        found, starts at 8 bits per pixel, which works without it
+#   virtio-tablet-pci    absolute pointer: no mouse grab (needs QEMUTablet)
+#   virtio-net-pci       network (needs QEMUVirtioNet); user-mode NAT
+#   romfile=             some QEMU packages (Ubuntu's 8.2) lack efi-virtio.rom;
+#                        the option ROM is not needed here
+set -e
+NDRV_NAME=qemu_vga.ndrv
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+QEMU=${QEMU:-qemu-system-ppc}
+DISK=""; BOOTARGS="-v"; G=""; MEM=256; PB=10000; NET=1; DISP=gtk; EXTRA=""
+NDRV=${QEMU_VGA_NDRV:-}; PRINT=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -s) BOOTARGS="-v -s";;
+        -g) G="$2"; shift;;
+        -m) MEM="$2"; shift;;
+        -p) PB="$2"; shift;;
+        -n) NET=0;;
+        -d) DISP="$2"; shift;;
+        -f) NDRV="$2"; shift;;
+        -x) EXTRA="$2"; shift;;
+        --print|--dry-run) PRINT=1;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0;;
+        -*) echo "unknown option $1" >&2; exit 2;;
+        *) DISK="$1";;
+    esac
+    shift
+done
+[ -n "$DISK" ] || { sed -n '2,24p' "$0" >&2; exit 2; }
+case "$DISK" in *.qcow2) FMT=qcow2;; *) FMT=raw;; esac
+
+# find_ndrv: print the directory that holds qemu_vga.ndrv, or nothing.
+# Order: -f / QEMU_VGA_NDRV; firmware/ next to this script or one level up
+# (a copy you put there yourself); QEMU's own data directories as reported
+# by "qemu-system-ppc -L help"; common install locations.
+find_ndrv() {
+    if [ -n "$NDRV" ]; then
+        if [ -d "$NDRV" ] && [ -f "$NDRV/$NDRV_NAME" ]; then
+            (cd "$NDRV" && pwd); return 0
+        elif [ -f "$NDRV" ] && [ "$(basename "$NDRV")" = "$NDRV_NAME" ]; then
+            (cd "$(dirname "$NDRV")" && pwd); return 0
+        fi
+        return 1
+    fi
+    QDIRS=$("$QEMU" -L help 2>/dev/null || true)
+    for d in "$SCRIPT_DIR/firmware" "$SCRIPT_DIR/../firmware" $QDIRS \
+             /usr/share/qemu /usr/local/share/qemu \
+             /opt/homebrew/share/qemu /opt/local/share/qemu; do
+        if [ -f "$d/$NDRV_NAME" ]; then (cd "$d" && pwd); return 0; fi
+    done
+    return 0
+}
+if ! NDRV_DIR=$(find_ndrv); then
+    echo "rhapsody-qemu.sh: $NDRV is not $NDRV_NAME or a directory holding it" >&2
+    echo "  (QEMU looks the file up by that exact name, so keep the name)" >&2
+    exit 2
+fi
+
+if [ -n "$NDRV_DIR" ]; then
+    [ -n "$G" ] || G=1024x768x32
+    echo "rhapsody-qemu.sh: using $NDRV_DIR/$NDRV_NAME" >&2
+else
+    [ -n "$G" ] || G=800x600x8
+    cat >&2 <<EOF
+rhapsody-qemu.sh: note: $NDRV_NAME was not found, so starting at $G.
+  Without it the guest draws through the plain Open Firmware framebuffer:
+  only 8-bit (256-colour) modes display correctly; thousands and millions
+  of colours give a garbled desktop, and the resolution is fixed by -g.
+  The file is part of QEMU (pc-bios/$NDRV_NAME in the QEMU source; many
+  distributions install it with QEMU's firmware files, Ubuntu's 8.2 package
+  does not).  Give its location with -f FILE or QEMU_VGA_NDRV=FILE, or put
+  it in $SCRIPT_DIR/firmware/.  See README.md.
+EOF
+    case "$G" in *x8) ;; *) echo "rhapsody-qemu.sh: warning: -g $G without $NDRV_NAME will display garbled" >&2;; esac
+fi
+
+# Build the command line in "$@" so that arguments with spaces stay intact.
+set -- "$QEMU"
+[ -n "$NDRV_DIR" ] && set -- "$@" -L "$NDRV_DIR"
+set -- "$@" -M g3beige -cpu g3 -m "$MEM" -g "$G" -icount shift=auto \
+    -drive "file=$DISK,format=$FMT,if=ide,index=0" \
+    -device virtio-tablet-pci -nic none
+if [ "$NET" = 1 ]; then
+    set -- "$@" -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$((PB+23))-:23,hostfwd=tcp:127.0.0.1:$((PB+21))-:21" \
+        -device virtio-net-pci,netdev=n0,disable-legacy=on,romfile=
+fi
+set -- "$@" -prom-env 'boot-device=hd:6,\\:tbxi' -prom-env "boot-args=$BOOTARGS"
+case "$DISP" in vnc=*) set -- "$@" -vnc "${DISP#vnc=}";; *) set -- "$@" -display "$DISP";; esac
+# shellcheck disable=SC2086
+[ -n "$EXTRA" ] && set -- "$@" $EXTRA
+
+if [ "$PRINT" = 1 ]; then
+    out=""
+    for a in "$@"; do
+        case "$a" in
+            *[!A-Za-z0-9_./:=,+-]*|"") a="'$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'";;
+        esac
+        out="$out${out:+ }$a"
+    done
+    printf '%s\n' "$out"
+    exit 0
+fi
+exec "$@"

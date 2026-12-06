@@ -1,0 +1,11 @@
+"Title" = "QEMU virtio network adapter (virtio-net-pci)";
+"Family" = "Network";
+"Location" = "";
+"Instance" = "0";
+"Version" = "1.0";
+"Driver Name" = "QEMUVirtioNet";
+"Class Names" = "QEMUVirtioNet";
+"Server Name" = "QEMUVirtioNet";
+"Matching" = "pci1af4,1041 pci1af4,1000";
+"Poll Interval" = "5";
+"Debug Level" = "1";

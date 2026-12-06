@@ -1,0 +1,10 @@
+"Title" = "QEMU idle nap (stops an idle guest from spinning a host CPU)";
+"Family" = "Other";
+"Location" = "";
+"Instance" = "0";
+"Version" = "1.0";
+"Driver Name" = "QEMUIdle";
+"Class Names" = "QEMUIdle";
+"Server Name" = "QEMUIdle";
+"Require OpenBIOS" = "Yes";
+"Debug Level" = "1";

@@ -1,0 +1,2 @@
+"QEMUVirtioNet" = "QEMU virtio network adapter";
+"Long Name" = "QEMU virtio network adapter (virtio-net-pci)";
