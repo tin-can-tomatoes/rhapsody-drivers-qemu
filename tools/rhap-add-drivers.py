@@ -6,6 +6,8 @@ drivers are present and loaded from the image's very first boot.
   rhap-add-drivers.py IMAGE BUNDLE.tar [BUNDLE.tar ...]   plan (dry run)
   rhap-add-drivers.py IMAGE BUNDLE.tar ... --write        install
   rhap-add-drivers.py IMAGE --remove NAME [--write]       take a bundle out
+  rhap-add-drivers.py IMAGE --comment-out NAME [--write]  disable a driver's boot line
+  rhap-add-drivers.py IMAGE --dec21143 [--write]          DEC 21143 table for tulip
   rhap-add-drivers.py IMAGE --list                        show what is there
   rhap-add-drivers.py IMAGE --undo UNDOFILE               restore the image
 
@@ -18,6 +20,11 @@ Each bundle tar holds one NAME.config directory (NAME_reloc, Default.table,
 directories 555, files 444), replacing a bundle of that name, and the line
 "    driverLoader D=NAME" is added after "    driverLoader D=SCSIServer" in
 /private/etc/startup/0700_Devices, as guest/install-qemu-drivers.sh does.
+--comment-out NAME turns "    driverLoader D=NAME" into "#   driverLoader
+D=NAME" and leaves the bundle in place (for -M mac99, --comment-out Floppy
+does what guest/prepare-mac99.sh does).  --dec21143 makes the table-only
+bundle DEC21143Q.config from the image's own DEC21x4Ethernet table and adds
+its line, as guest/install-dec21143.sh does in the guest.
 
 The file system is changed with a small UFS (FFS) writer: inodes,
 fragments and blocks (with a single indirect block), directory entries, and
@@ -38,7 +45,7 @@ import tarfile
 import time
 import zlib
 
-VERSION = '1.0'
+VERSION = '1.1'
 DRIVERS = '/private/Drivers/ppc'
 STARTUP = '/private/etc/startup/0700_Devices'
 ANCHOR = '    driverLoader D=SCSIServer'
@@ -1041,6 +1048,20 @@ class Bundle:
             if f in self.dirs:
                 raise Refuse('%s: %s is both a file and a directory' % (path, f))
 
+    @classmethod
+    def table_only(cls, name, table, origin):
+        """A bundle with only NAME.config/Default.table (no NAME_reloc): a
+        table that adds matching ids to a driver built into the kernel."""
+        b = cls.__new__(cls)
+        b.path = origin
+        b.name = name
+        b.top = name + '.config'
+        b.dirs = {b.top}
+        b.files = {b.top + '/Default.table': table}
+        now = int(time.time())
+        b.mtime = {b.top: now, b.top + '/Default.table': now}
+        return b
+
     def children(self, d):
         out = []
         for x in sorted(self.dirs | set(self.files)):
@@ -1141,6 +1162,48 @@ def startup_remove(text, name):
     return b'\n'.join(keep), len(lines) - len(keep)
 
 
+def startup_comment_out(text, name):
+    """'    driverLoader D=NAME' -> '#   driverLoader D=NAME' (same length, as
+    guest/prepare-mac99.sh does for Floppy).  Returns (text, changed, already)."""
+    lines = text.split(b'\n')
+    want = b'    driverLoader D=' + name.encode()
+    pat = re.compile(rb'^' + re.escape(want) + rb'(\s.*)?$')
+    done = re.compile(rb'^#\s*driverLoader\s+D=' + re.escape(name.encode()) + rb'(\s.*)?$')
+    changed = already = 0
+    for k, l in enumerate(lines):
+        if pat.match(l):
+            lines[k] = b'#   ' + l[4:]
+            changed += 1
+        elif done.match(l):
+            already += 1
+    return b'\n'.join(lines), changed, already
+
+
+DEC_STOCK = DRIVERS + '/DEC21x4Ethernet.config/Default.table'
+
+
+def dec21143_bundle(fs):
+    """DEC21143Q.config from the image's own DEC21x4Ethernet table, as
+    guest/install-dec21143.sh makes it: "Server Name" removed (the DEC21x4
+    class is built into the kernel), "pci1011,19" (QEMU's tulip) put first
+    in "Matching"."""
+    ino = fs.lookup(DEC_STOCK)
+    if not ino:
+        raise Refuse('--dec21143: %s not found in the image' % DEC_STOCK)
+    ip = fs.get_inode(ino)
+    if ip.ftype != IFREG:
+        raise Refuse('--dec21143: %s is not a regular file' % DEC_STOCK)
+    out = []
+    for l in fs.read_file(ip).split(b'\n'):     # per line, first match, like sed
+        l = l.replace(b'"Server Name" = "DEC21x4Ethernet";', b'', 1)
+        l = l.replace(b'"Matching" = "', b'"Matching" = "pci1011,19 ', 1)
+        out.append(l)
+    table = b'\n'.join(out)
+    if b'pci1011,19' not in table:
+        raise Refuse('--dec21143: no "Matching" line found in %s' % DEC_STOCK)
+    return Bundle.table_only('DEC21143Q', table, 'the image\'s ' + DEC_STOCK)
+
+
 def describe(fs):
     print('image: %s (%d bytes%s)' % (fs.img.path, fs.img.size, ', block device' if fs.img.isdev else ''))
     print('Rhapsody UFS at byte %d: %d-byte blocks, %d-byte fragments, %d cylinder groups, '
@@ -1170,7 +1233,7 @@ def do_list(fs):
             print('  %3d: %s' % (k, l.decode('latin-1')))
 
 
-def plan(fs, bundles, removes, boot_line):
+def plan(fs, bundles, removes, boot_line, comment_out=()):
     """Make every change in memory.  Returns a list of human-readable actions."""
     actions = []
     dino = fs.lookup(DRIVERS)
@@ -1220,6 +1283,14 @@ def plan(fs, bundles, removes, boot_line):
             if b.name not in added:
                 ls = [l for l in newtext.split(b'\n') if l.endswith(b'D=' + b.name.encode())]
                 actions.append('%s already has a line for %s: %s' % (STARTUP, b.name, ls[0].decode('latin-1').strip()))
+    for name in comment_out:
+        newtext, k, already = startup_comment_out(newtext, name)
+        if k:
+            actions.append('comment out %d "    driverLoader D=%s" line(s) in %s' % (k, name, STARTUP))
+        elif already:
+            actions.append('%s: the driverLoader D=%s line is already commented out' % (STARTUP, name))
+        else:
+            actions.append('%s: no driverLoader D=%s line; nothing to comment out' % (STARTUP, name))
     if newtext != text:
         fs.write_file(sip, newtext, cow=True)     # new blocks, then the inode switches over
         sip.mtime = sip.ctime = fs.now
@@ -1375,6 +1446,12 @@ def main(argv=None):
     ap.add_argument('--write', action='store_true', help='apply the changes (default: only show the plan)')
     ap.add_argument('--remove', action='append', default=[], metavar='NAME',
                     help='remove /private/Drivers/ppc/NAME.config and its driverLoader line')
+    ap.add_argument('--comment-out', action='append', default=[], metavar='NAME',
+                    help='comment out the "    driverLoader D=NAME" line of 0700_Devices (the bundle '
+                    'stays); for -M mac99: --comment-out Floppy')
+    ap.add_argument('--dec21143', action='store_true',
+                    help='also install DEC21143Q.config, made from the image\'s own DEC21x4Ethernet table '
+                    'with QEMU\'s tulip id added (as guest/install-dec21143.sh does), and its line')
     ap.add_argument('--list', action='store_true', help='list installed bundles and driverLoader lines')
     ap.add_argument('--undo', metavar='UNDOFILE', help='restore the blocks saved in UNDOFILE')
     ap.add_argument('--undo-file', metavar='PATH', help='where to save the undo file '
@@ -1387,31 +1464,40 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         if a.undo:
-            if a.bundles or a.remove or a.list:
-                raise Refuse('--undo cannot be combined with bundles, --remove or --list')
+            if a.bundles or a.remove or a.list or a.comment_out or a.dec21143:
+                raise Refuse('--undo cannot be combined with bundles, --remove, --comment-out, '
+                             '--dec21143 or --list')
             img = Image(a.image, write=True)
             do_undo(img, a.undo, a.force)
             return 0
         if a.list:
-            if a.bundles or a.remove or a.write:
+            if a.bundles or a.remove or a.write or a.comment_out or a.dec21143:
                 raise Refuse('--list cannot be combined with other actions')
             do_list(FS(Image(a.image, write=False)))
             return 0
-        if not a.bundles and not a.remove:
-            raise Refuse('nothing to do: give bundle tar files, --remove NAME, --list or --undo')
+        if not a.bundles and not a.remove and not a.comment_out and not a.dec21143:
+            raise Refuse('nothing to do: give bundle tar files, --remove NAME, --comment-out NAME, '
+                         '--dec21143, --list or --undo')
         bundles = [Bundle(p) for p in a.bundles]
-        names = [b.name for b in bundles]
+        names = [b.name for b in bundles] + (['DEC21143Q'] if a.dec21143 else [])
         if len(set(names)) != len(names):
             raise Refuse('the same bundle name is given twice')
         if set(names) & set(a.remove):
             raise Refuse('a bundle cannot be installed and removed in the same run')
+        if a.no_boot_line and a.comment_out:
+            raise Refuse('--comment-out changes 0700_Devices; it cannot be combined with --no-boot-line')
+        for n in a.comment_out:
+            if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', n):
+                raise Refuse('--comment-out: %r is not a driver name' % n)
         for n in a.remove:
             if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', n):
                 raise Refuse('--remove: %r is not a bundle name (give NAME, not NAME.config)' % n)
         img = Image(a.image, write=a.write)
         fs = FS(img)
         describe(fs)
-        actions, changed = plan(fs, bundles, a.remove, not a.no_boot_line)
+        if a.dec21143:
+            bundles.append(dec21143_bundle(fs))
+        actions, changed = plan(fs, bundles, a.remove, not a.no_boot_line, a.comment_out)
         for x in actions:
             print(x)
         if not changed:
