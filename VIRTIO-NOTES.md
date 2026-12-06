@@ -25,10 +25,11 @@ tag:
    For network and block, also give `disable-legacy=on`. Legacy I/O-port
    BARs are not assigned by OpenBIOS on g3beige, so the legacy interface
    is unreachable anyway. [verified]
-2. **Do not use interrupts.** On g3beige, PCI interrupt lines reach this
-   kernel's Heathrow handler in a way it cannot acknowledge, and the result
-   is an interrupt storm. On mac99 they are not delivered at all (details
-   in §5). **Poll** the used rings from a kernel thread or from IOEthernet's
+2. **Do not use interrupts on a stock kernel.** On g3beige, PCI interrupt
+   lines reach this kernel's Heathrow handler in a way it cannot
+   acknowledge, and the result is an interrupt storm. On mac99 they are not
+   delivered at all (details in §5). The `heathrow-levels` kernel patch
+   fixes g3beige; see §5 and KERNEL-PATCHES.md. **Poll** the used rings from a kernel thread or from IOEthernet's
    timeout. Tell the device not to interrupt
    (`VIRTQ_AVAIL_F_NO_INTERRUPT`), and set INTx Disable in the PCI command
    register. [verified]
@@ -228,11 +229,44 @@ Short answer: poll. [verified]
   Measured cost: QEMUVirtioNet polling every 5 ms plus QEMUTablet polling
   every 10 ms adds no visible host CPU. An idle guest with QEMUIdle sits at
   5–13 % of one host core. [verified]
-- If you ever fix the interrupt path (for example a kernel patch that also
-  reads Heathrow's level register), the DriverKit way is
-  `IODirectDevice`'s interrupt port plus `-interruptOccurred`. The
-  device's `AAPL,interrupts` property (0x17 = 23 on g3beige) is what the
-  kernel would register. [source]
+- **With the `heathrow-levels` kernel patch** (`tools/rhap-qemu-kernel.py`,
+  [KERNEL-PATCHES.md](KERNEL-PATCHES.md)), the kernel's Heathrow handler
+  also reads the level register, and PCI interrupts on g3beige are
+  delivered, masked and re-enabled normally. Shown with the stock DEC21x4
+  driver on `tulip` (BOOTP, ping 0.1–1 ms, FTP at 13–14 MB/s down,
+  11–12 MB/s up, a 20-minute soak with no errors) and with the stock USB
+  stack. [verified, with the patch only] Without the patch the polling
+  advice above stands, and the drivers here keep polling either way.
+
+### Interrupt mode for a virtio driver (design notes, untested)
+Nothing below has been tried. It is what switching QEMUVirtioNet to
+interrupts would take on a patched kernel:
+- Keep `+deviceStyle` = `IO_DirectDevice`. The kernel already registers the
+  node's interrupt (`AAPL,interrupts`; the DEC driver's log shows the
+  kernel's own number for it, for example `irq 0` or `irq 13` depending on
+  the slot) when it builds the device description. [source]
+- Do not set `VIRTQ_AVAIL_F_NO_INTERRUPT` on the receive (and, if wanted,
+  transmit) queue, and leave INTx Disable (PCI command bit 10) clear.
+- After the queues are set up and DRIVER_OK is written, call
+  `[self enableAllInterrupts]`.
+- Implement `-interruptOccurred`: read the ISR status byte (spec §4.1.4.5;
+  reading it acknowledges the device and drops INTx), service the used
+  rings as the poll routine does now, then call `[self enableAllInterrupts]`
+  again. DriverKit's dispatch masks the line before the message reaches the
+  I/O thread, so the driver must re-enable it. [source: Darwin 0.3
+  `PPCKernBus.m`]
+- Keep a slow timeout (for example 100 ms) as a safety net for lost
+  notifications, and fall back to polling when the kernel is unpatched.
+  There is no reliable way for the driver to detect the patch other than
+  checking the patched kernel words, so a table key ("Use Interrupts") is
+  simpler.
+- Expected gain, by comparison with the interrupt-driven DEC driver on the
+  same patched kernel: round-trip latency from about 10 ms to under 1 ms,
+  and some throughput (DEC 13–14 MB/s against QEMUVirtioNet's 9–10 MB/s).
+  Not measured for virtio.
+- QEMUTablet is an `IOEventSource`, not an `IODirectDevice`, so it would
+  need a helper object to own the interrupt. Its 10 ms poll is already
+  adequate for a pointer.
 
 ## 6. Plugging a network driver into the OS [verified with QEMUVirtioNet]
 

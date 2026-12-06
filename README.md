@@ -19,7 +19,10 @@ the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
     (measured 100 % → 5–13 %).
 
 Also here: `VIRTIO-NOTES.md`, an implementer's guide to virtio drivers on
-this OS (virtio-blk next).
+this OS (virtio-blk next), and `KERNEL-PATCHES.md` with
+`tools/rhap-qemu-kernel.py`: two optional kernel patches for QEMU images
+that make PCI interrupts work on g3beige and give correct guest time without
+`-icount` (see "Two ways to run it" below).
 
 ## Status
 
@@ -28,6 +31,7 @@ this OS (virtio-blk next).
 | QEMUTablet 1.0 | `virtio-tablet-pci` | Works under QEMU 8.2 with pointer input injected through QMP (`input-send-event`), checked with screenshots: tracking, clicks, double-clicks, log out and resolution changes. **Not yet used in an interactive QEMU window** (GTK, SDL, Cocoa or VNC). |
 | QEMUVirtioNet 1.0 | `virtio-net-pci` (modern, `disable-legacy=on`) | Works under QEMU 8.2 with user-mode networking: BOOTP, ping, telnet, ftp at 7–9 MB/s. Tap/bridged networking and the transitional device ID untested. |
 | QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
+| Kernel patches (`tools/rhap-qemu-kernel.py`) | `heathrow-levels`, `timebase-of` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak; byte-identical after undo. See `KERNEL-PATCHES.md`. |
 
 For every emulated device, the driver behind it and the remaining gaps, see
 `DRIVER-LANDSCAPE.md`.
@@ -36,9 +40,11 @@ Everything here was tested only under QEMU 8.2 on a Linux host, with input
 injected through QMP. These are drivers for emulated devices; none of them
 does anything on a real Mac (QEMUIdle stays inactive unless the device tree
 shows QEMU's OpenBIOS). All three **poll** their devices instead of using
-interrupts, because PCI interrupts do not work for this kernel on QEMU's
-PowerPC Mac machines: on g3beige they cause an interrupt storm that hangs
-the guest, and on mac99 they are never delivered (`VIRTIO-NOTES.md` §5).
+interrupts, because PCI interrupts do not work for the stock kernel on
+QEMU's PowerPC Mac machines: on g3beige they cause an interrupt storm that
+hangs the guest, and on mac99 they are never delivered (`VIRTIO-NOTES.md`
+§5). The optional `heathrow-levels` kernel patch fixes this on g3beige; the
+drivers poll either way.
 
 Every number below was measured in this work unless marked otherwise.
 Timings are host wall-clock seconds. They are single runs on a shared
@@ -51,11 +57,39 @@ developer tools, which most users will not have, so the built drivers are
 attached to this repository's releases rather than kept in the source tree.
 The release holds one tar per driver (`QEMUTablet-bundle.tar`,
 `QEMUVirtioNet-bundle.tar`, `QEMUIdle-bundle.tar`) and the guest installer
-`install-qemu-drivers.sh`. See "Installing the drivers" below.
+`install-qemu-drivers.sh`; it also carries copies of the host tools
+`rhap-add-drivers.py` and `rhap-qemu-kernel.py` and of the guest script
+`install-dec21143.sh`, which are in this source tree as well. See "Installing the drivers" below.
 
-## Recommended command line
+## Two ways to run it
 
-`scripts/rhapsody-qemu.sh DISK [-s] [-g WxHxD] [-m MB] [-p PORTBASE] [-n] [-d gtk|sdl|vnc=:1|none] [-f NDRV] [-x ARGS] [--print]`
+1. **Stock kernel** (nothing changed in the guest's kernel): `-icount
+   shift=auto` for correct time, and the polled drivers QEMUVirtioNet and
+   QEMUTablet for network and pointer. This is the default of the launcher
+   and is described in the rest of this file:
+
+       scripts/rhapsody-qemu.sh DISK
+
+2. **Patched kernel**: apply the two QEMU kernel patches to the image from
+   the host, install the DEC 21143 table in the guest once, and run without
+   `-icount`, with QEMU's `tulip` NIC driven by the stock DEC21x4 driver and a
+   USB keyboard. QEMUTablet (pointer) and QEMUIdle are still used; the stock
+   USB stack does not drive QEMU's `usb-tablet`. Measured: correct time at
+   full emulation speed, FTP at about 14 MB/s down and 11 MB/s up, ping under
+   1 ms (KERNEL-PATCHES.md has the details and limits):
+
+       tools/rhap-qemu-kernel.py rhapsody.img status
+       tools/rhap-qemu-kernel.py rhapsody.img apply all            # dry run
+       tools/rhap-qemu-kernel.py rhapsody.img apply all --write
+       # in the guest, once, as root:  sh install-dec21143.sh
+       scripts/rhapsody-qemu.sh rhapsody.img --patched-kernel
+
+   `tools/rhap-qemu-kernel.py rhapsody.img undo all --write` puts the
+   kernel back; the image was byte-identical afterwards in the tests.
+
+## Recommended command line (stock kernel)
+
+`scripts/rhapsody-qemu.sh DISK [-s] [-g WxHxD] [-m MB] [-p PORTBASE] [-n] [-d gtk|sdl|vnc=:1|none] [-f NDRV] [-x ARGS] [--patched-kernel] [--print]`
 runs (with `qemu_vga.ndrv` found in `DIR`):
 
     qemu-system-ppc -L DIR \
@@ -67,7 +101,9 @@ runs (with `qemu_vga.ndrv` found in `DIR`):
       -prom-env 'boot-device=hd:6,\\:tbxi' -prom-env 'boot-args=-v' \
       -display gtk
 
-`--print` shows the command line without starting QEMU. `-x` adds QEMU
+`--print` shows the command line without starting QEMU. `--patched-kernel`
+switches to the patched-kernel layout (no `-icount`, `tulip` instead of
+virtio-net, `-usb -device usb-kbd,port=2`; see KERNEL-PATCHES.md). `-x` adds QEMU
 arguments (for example a second disk), `-n` leaves out the network. The
 QEMU binary can be changed with the `QEMU` environment variable.
 
@@ -76,7 +112,7 @@ Why each part is there:
 | Option | Reason (evidence in Phase 1) |
 |---|---|
 | `-M g3beige -cpu g3` | The only machine type that boots the stock kernel to the desktop. mac99 either has an interrupt storm or loses interrupts. `-cpu 7400`, `750cx` and `7447` also boot (single user in 22 s). `-smp` cannot be used: g3beige supports one CPU. |
-| `-icount shift=auto` | Keeps the guest clock at real time **and** avoids the CPU-speed overflow, with the **unpatched** kernel. No kernel patch is needed. |
+| `-icount shift=auto` | Keeps the guest clock at real time **and** avoids the CPU-speed overflow, with the **unpatched** kernel. No kernel patch is needed. (With the `timebase-of` kernel patch it can be left out; see KERNEL-PATCHES.md.) |
 | `-L DIR` | Lets QEMU find `qemu_vga.ndrv` (part of QEMU, not included here; see below). OpenBIOS attaches it and Rhapsody's NDRV shim runs it. This gives correct 16/32-bit colour and a resolution list in Monitors. |
 | `-g 1024x768x32` | The start-up mode. Any mode in the NDRV's list works. Without the NDRV only `x8` depths display correctly, so the script then starts at `800x600x8`. |
 | `virtio-tablet-pci` | Absolute pointer, so no grab and no "escape" key is needed. Needs **QEMUTablet**. The ADB mouse stays as a fallback. |
@@ -145,7 +181,7 @@ desktop, and the resolution is whatever `-g` set.
 | stock kernel, `-icount shift=4` (older launch scripts) | 19.9 s | 74.3 s | **101 s** (guest clock 0.59× real time) | ≈2.1 |
 | `clock`-patched kernel, no `-icount` | 15.3–15.9 s | 33.8–37.4 s | **23 s** (guest clock **2.6× fast**) | ≈1.3 |
 | **stock kernel, `-icount shift=auto`** | 22.1–22.2 s | 57.0 s | **61.5 s** (correct; ~1.5 s is the measuring channel) | 1.5–1.8 |
-| recommended (patched kernel, auto, NDRV 1024x768x32, tablet, idle, no NIC) | – | 58.0 s | guest 61 s in 64.4 s, drivers loaded | 1.54 |
+| recommended (`clock`-patched kernel, auto, NDRV 1024x768x32, tablet, idle, no NIC) | – | 58.0 s | guest 61 s in 64.4 s, drivers loaded | 1.54 |
 | recommended + virtio-net (test image's network settings unchanged) | – | 149 s | | |
 | … + DNS 10.0.2.3, `TIMESYNC=-NO-` | – | 150 s (no effect) | | |
 | … + `HOSTNAME=rhapsody`, `ROUTER=10.0.2.2` | – | 97.9 s | | |
@@ -154,6 +190,9 @@ desktop, and the resolution is whatever `-g` set.
 The `clock` patch is the one applied by `rhap-mdd-patch` from
 [rhapsody-patcher-mdd-linux](https://github.com/tin-can-tomatoes/rhapsody-patcher-mdd-linux);
 it was written for real hardware and is not needed under QEMU (see below).
+For running without `-icount`, the `timebase-of` patch in
+`tools/rhap-qemu-kernel.py` replaces it: correct guest time at full speed
+(KERNEL-PATCHES.md). The rows in this table are without that patch.
 The guest timings are guest-reported and were converted with the
 measured clock rate. The awk loop is `awk 'BEGIN{for(i=0;i<1000000;i++)s+=i*2}'`.
 
@@ -192,10 +231,10 @@ Findings:
 ### Network with the stock drivers
 | Device | Result |
 |---|---|
-| `-device tulip,romfile=` (DEC 21143, 1011:0019), g3beige | The stock `DEC21x4Ethernet` table does not list `pci1011,19`. A copy of its table with the ID added (`DEC21143Q.config`, no `_reloc`) makes the **built-in** DEC21x4 class bind (`en0`, MAC read, MII link PASS). The first `ifconfig en0 up` then **hangs the guest in an interrupt storm**: QEMU models Heathrow inputs 20–28 as level-only; the kernel's Heathrow handler reads only the event registers (traced: `heathrow_read 0x20/0x10 = 0`, about 300,000 times in 0.3 s). |
+| `-device tulip,romfile=` (DEC 21143, 1011:0019), g3beige | The stock `DEC21x4Ethernet` table does not list `pci1011,19`. A copy of its table with the ID added (`DEC21143Q.config`, no `_reloc`) makes the **built-in** DEC21x4 class bind (`en0`, MAC read, MII link PASS). The first `ifconfig en0 up` then **hangs the guest in an interrupt storm**: QEMU models Heathrow inputs 20–28 as level-only; the kernel's Heathrow handler reads only the event registers (traced: `heathrow_read 0x20/0x10 = 0`, about 300,000 times in 0.3 s). With the `heathrow-levels` kernel patch this works (KERNEL-PATCHES.md). |
 | tulip on `mac99,usb=off` | Binds and reports the link. QEMU's trace shows ARP going out, the reply arriving and `tulip_irq ... assert`, but the interrupt never reaches the driver: `ping` → "Host is down", Opkts 0. |
 | `sungem` / UniNEnet on mac99 | Not tested. The mac99 interrupt problems above affect any PCI NIC there. |
-| `pci-ohci` + `usb-tablet`, g3beige | `Registering: USBCMD [usb]` appears and boot is fine, but the tablet is never enumerated (QEMU `info usb`: `Device 0.0`, never given an address). The same PCI interrupt problem applies. |
+| `pci-ohci` + `usb-tablet`, g3beige | `Registering: USBCMD [usb]` appears and boot is fine, but the tablet is never enumerated (QEMU `info usb`: `Device 0.0`, never given an address). The same PCI interrupt problem applies. With the `heathrow-levels` patch, USB keyboard and mouse work and the tablet is enumerated but not driven: it is not a boot-protocol device (KERNEL-PATCHES.md). |
 | **`virtio-net-pci` + QEMUVirtioNet** (new, polled) | Works: BOOTP address 10.0.2.15 at boot, ping, telnet, ftp. See Phase 2. |
 
 ### Display
@@ -226,18 +265,24 @@ Findings:
 - **Shutdown/restart**: `reboot` restarts cleanly into a new boot.
   `halt` stops at `syncing disks... Killing all processes` with QEMU
   still running at 100 % CPU, and nothing powers off. Close QEMU after
-  that message (or use QMP `quit`). Not fixed.
+  that message (or use QMP `quit`). Not fixed. Cause, from the
+  disassembly: the power-off path sends PMU commands and only when a PMU
+  driver exists; g3beige has a Cuda, so nothing is sent (KERNEL-PATCHES.md).
 - **Date/time**: `WARNING: preposterous time in Real Time Clock` at every
   boot, with `-rtc base=2000-06-01`, `2020-06-01` or the default alike.
   The kernel then takes the date from the root file system's last-write
-  time (for example "Dec 10 2025"). The cause in the kernel's Cuda RTC
-  read path was not found, and this is not fixed. Workaround: set the
-  date once per boot, by hand or with `ntpdate` once the network is up.
+  time (for example "Dec 10 2025"). Not fixed. A QEMU trace shows the
+  kernel asking the Cuda for the time and QEMU answering correctly; the
+  kernel reads it asynchronously and its boot-time check still sees a time
+  before 1971. The exact ordering was not pinned down (KERNEL-PATCHES.md).
+  Workaround: set the date once per boot, by hand or with `ntpdate` once
+  the network is up.
 - **Sound**: g3beige has no sound device; `PPCAwacs` and `drvPPCBurgundy`
   report `No Such Device`. QEMU 8.2 offers PCI `ES1370`, `AC97`,
   `intel-hda`/`ich9-intel-hda` and `virtio-sound-pci`; ISA `sb16`,
   `cs4231a`, `gus` and `adlib` (g3beige has no ISA bus); and `usb-audio`
-  (USB does not work, see above). An ES1370 or virtio-sound driver would
+  (USB does not work with the stock kernel; with the kernel patch, USB
+  audio was not tried). An ES1370 or virtio-sound driver would
   have to poll like the drivers here. Not built.
 - **Scroll wheel**: this OS has no wheel event. `NX_LASTEVENT` is 15 in
   1.2v3's `bsd/dev/event.h`, and no event type or EventDriver method
@@ -253,7 +298,7 @@ Server 1.0 developer tools (`cd X.drvproj && gnumake`) and loaded with
 `driverLoader D=X`. Each logs through IOLog with a fixed prefix, declines
 cleanly when its device is absent, and touches nothing it has not
 identified. All of them **poll**: PCI interrupts are unusable on these
-machines (see `VIRTIO-NOTES.md` §5).
+machines with the stock kernel (see `VIRTIO-NOTES.md` §5).
 
 | | Source | Release asset |
 |---|---|---|
@@ -423,8 +468,10 @@ server … press 'c'". Press `c`.
 
 ### QEMUTablet: seamless absolute pointer
 - **Device choice.**
-  - USB tablet: the stock USB stack never enumerates the device (PCI
-    interrupt problem).
+  - USB tablet: with the stock kernel the USB stack never enumerates the
+    device (PCI interrupt problem). With the `heathrow-levels` kernel patch
+    it is enumerated but still not driven, because QEMU's tablet is not a
+    boot-protocol HID device and the stock driver handles only those.
   - ADB: QEMU's ADB mouse is relative only.
   - `virtio-tablet-pci`: needs only memory-mapped registers and a ring
     the driver can poll, so it is independent of the broken interrupt
@@ -554,18 +601,17 @@ server … press 'c'". Press `c`.
   the boot volume (BootX and root-device selection; see
   `VIRTIO-NOTES.md` §7). It would serve secondary volumes only. The notes
   give the request format and the OS hooks.
-- **Fixing PCI interrupts** (a kernel patch so the Heathrow handler also
-  reads the level register) would let interrupt-driven drivers work,
-  including the stock DEC21x4 on `tulip` and stock USB with
-  `usb-tablet`. It is the most valuable next step for wider device
-  support; the evidence and the location are in §5 of the notes. Not
-  attempted: it means patching the kernel binary.
+- **PCI interrupts** are now fixed for g3beige by the optional
+  `heathrow-levels` kernel patch (KERNEL-PATCHES.md): the stock DEC21x4 on
+  `tulip` and the stock USB keyboard and mouse work with it. QEMU's
+  `usb-tablet` still is not driven. The drivers here were not switched to
+  interrupts; VIRTIO-NOTES.md §5 sketches what that would take.
 - **Wheel**: there are no wheel events. The least-bad mapping would turn
   wheel clicks into arrow or page keys through `-keyboardEvent:...`,
   which needs keymap-correct char codes. It was not attempted; scrolling
   was out of scope for this work.
-- **Real-time clock** at boot, and **`halt` power-off**: both
-  investigated only as far as described above.
+- **Real-time clock** at boot, and **`halt` power-off**: causes described
+  above and in KERNEL-PATCHES.md; neither is patched.
 - **ES1370 / virtio-sound** audio driver: not started.
 - **Unverified**:
   - the interactive GTK/SDL/VNC pointer behaviour (only QMP was
@@ -582,10 +628,13 @@ server … press 'c'". Press `c`.
 |---|---|
 | `README.md` | this file |
 | `VIRTIO-NOTES.md` | guide to writing virtio drivers for this OS (verified vs spec-only statements marked) |
+| `KERNEL-PATCHES.md` | the two optional QEMU kernel patches: what they change, why, measurements, the tool |
+| `tools/rhap-qemu-kernel.py` | applies and removes the kernel patches on a raw disk image from the host (dry run unless `--write`) |
+| `guest/install-dec21143.sh` | optional guest step for the patched kernel: lets the stock DEC21x4 driver bind to QEMU's `tulip` |
 | `drivers/*.drvproj` | driver sources (`gnumake` in the guest) |
 | `drivers/common/virtio_pci.[ch]` | the shared virtio 1.0 transport (reference copy; see above) |
 | `guest/install-qemu-drivers.sh` | guest-side installer (bundles → `/private/Drivers/ppc`, boot hook); also a release asset |
-| `scripts/rhapsody-qemu.sh` | host launcher with the recommended configuration; finds `qemu_vga.ndrv` or falls back to 8-bit colour |
+| `scripts/rhapsody-qemu.sh` | host launcher with the recommended configuration; finds `qemu_vga.ndrv` or falls back to 8-bit colour; `--patched-kernel` for a patched image |
 | `scripts/make-driver-disk.sh` | builds a raw disk carrying the bundles and the installer, for a guest without network |
 | `tools/tn.py` | minimal scriptable telnet client: logs in through the forwarded telnet port, runs one command, prints the session |
 | `tools/rhap-add-drivers.py` | installs driver bundles into a raw Rhapsody disk image from the host, without booting it (see "Installing the drivers") |

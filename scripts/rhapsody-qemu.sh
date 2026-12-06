@@ -18,6 +18,11 @@
 #   -f NDRV           qemu_vga.ndrv to use: the file, or a directory holding it
 #                     (also taken from the QEMU_VGA_NDRV environment variable)
 #   -x ARGS           extra QEMU arguments (quoted; split at spaces)
+#   --patched-kernel  for a kernel carrying the heathrow-levels and timebase-of
+#                     patches (tools/rhap-qemu-kernel.py, KERNEL-PATCHES.md):
+#                     no -icount, tulip NIC (stock DEC21x4 driver, needs the
+#                     guest's DEC21143Q table) instead of virtio-net, and a
+#                     USB keyboard; the virtio tablet stays
 #   --print           print the QEMU command line instead of running it
 #
 #   Environment: QEMU (default qemu-system-ppc), QEMU_VGA_NDRV (as -f).
@@ -35,14 +40,14 @@
 #                        found, starts at 8 bits per pixel, which works without it
 #   virtio-tablet-pci    absolute pointer: no mouse grab (needs QEMUTablet)
 #   virtio-net-pci       network (needs QEMUVirtioNet); user-mode NAT
-#   romfile=             some QEMU packages (Ubuntu's 8.2) lack efi-virtio.rom;
-#                        the option ROM is not needed here
+#   romfile=             some QEMU packages (Ubuntu's 8.2) lack efi-virtio.rom
+#                        (and the tulip ROM); the option ROM is not needed here
 set -e
 NDRV_NAME=qemu_vga.ndrv
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 QEMU=${QEMU:-qemu-system-ppc}
 DISK=""; BOOTARGS="-v"; G=""; MEM=256; PB=10000; NET=1; DISP=gtk; EXTRA=""
-NDRV=${QEMU_VGA_NDRV:-}; PRINT=0
+NDRV=${QEMU_VGA_NDRV:-}; PRINT=0; PATCHED=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -s) BOOTARGS="-v -s";;
@@ -53,14 +58,15 @@ while [ $# -gt 0 ]; do
         -d) DISP="$2"; shift;;
         -f) NDRV="$2"; shift;;
         -x) EXTRA="$2"; shift;;
+        --patched-kernel) PATCHED=1;;
         --print|--dry-run) PRINT=1;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0;;
+        -h|--help) sed -n '2,29p' "$0"; exit 0;;
         -*) echo "unknown option $1" >&2; exit 2;;
         *) DISK="$1";;
     esac
     shift
 done
-[ -n "$DISK" ] || { sed -n '2,24p' "$0" >&2; exit 2; }
+[ -n "$DISK" ] || { sed -n '2,29p' "$0" >&2; exit 2; }
 case "$DISK" in *.qcow2) FMT=qcow2;; *) FMT=raw;; esac
 
 # find_ndrv: print the directory that holds qemu_vga.ndrv, or nothing.
@@ -111,12 +117,25 @@ fi
 # Build the command line in "$@" so that arguments with spaces stay intact.
 set -- "$QEMU"
 [ -n "$NDRV_DIR" ] && set -- "$@" -L "$NDRV_DIR"
-set -- "$@" -M g3beige -cpu g3 -m "$MEM" -g "$G" -icount shift=auto \
-    -drive "file=$DISK,format=$FMT,if=ide,index=0" \
-    -device virtio-tablet-pci -nic none
+set -- "$@" -M g3beige -cpu g3 -m "$MEM" -g "$G"
+# Stock kernel: -icount shift=auto keeps guest time right.  Patched kernel
+# (timebase-of): time is right without it, at full emulation speed.
+[ "$PATCHED" = 1 ] || set -- "$@" -icount shift=auto
+set -- "$@" -drive "file=$DISK,format=$FMT,if=ide,index=0"
+# Patched kernel (heathrow-levels): PCI interrupts work, so the stock USB
+# stack drives a USB keyboard.  port=2: a lone device on root-hub port 1 was
+# never enumerated in testing, one on port 2 was.  The stock USB stack does
+# not drive QEMU's usb-tablet, so the absolute pointer stays
+# virtio-tablet-pci (QEMUTablet).
+[ "$PATCHED" = 1 ] && set -- "$@" -usb -device usb-kbd,port=2
+set -- "$@" -device virtio-tablet-pci -nic none
 if [ "$NET" = 1 ]; then
-    set -- "$@" -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$((PB+23))-:23,hostfwd=tcp:127.0.0.1:$((PB+21))-:21" \
-        -device virtio-net-pci,netdev=n0,disable-legacy=on,romfile=
+    set -- "$@" -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$((PB+23))-:23,hostfwd=tcp:127.0.0.1:$((PB+21))-:21"
+    if [ "$PATCHED" = 1 ]; then
+        set -- "$@" -device tulip,netdev=n0,romfile=
+    else
+        set -- "$@" -device virtio-net-pci,netdev=n0,disable-legacy=on,romfile=
+    fi
 fi
 set -- "$@" -prom-env 'boot-device=hd:6,\\:tbxi' -prom-env "boot-args=$BOOTARGS"
 case "$DISP" in vnc=*) set -- "$@" -vnc "${DISP#vnc=}";; *) set -- "$@" -display "$DISP";; esac
