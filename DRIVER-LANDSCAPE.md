@@ -78,4 +78,4 @@ driver here; the launch script only makes sure QEMU can find it.
 7. **Paravirtual disk.** Useful only for secondary volumes.
 8. **Host integration** beyond the network: shared folders, clipboard.
 
-No licence has been chosen yet.
+Licensed under the MIT License; see [LICENSE](LICENSE).

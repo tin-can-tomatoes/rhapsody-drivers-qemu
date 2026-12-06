@@ -497,4 +497,4 @@ server … press 'c'". Press `c`.
   `rhap-mdd-patch`, including the `clock` kernel patch mentioned above
   (not needed under QEMU).
 
-No licence has been chosen for this code yet.
+Licensed under the MIT License; see [LICENSE](LICENSE).
