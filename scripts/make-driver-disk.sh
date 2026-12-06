@@ -19,6 +19,8 @@
 #       dd if=/dev/rhd1h bs=512 count=600 | tar xf -
 #       sh install-qemu-drivers.sh
 #       reboot
+#   (Until QEMUPower is loaded, that restart stops in the firmware under
+#   QEMU: once the disks are synced, quit QEMU and start it again.)
 #   (If the disk is attached elsewhere, find it with "dmesg | grep hd".)
 #   Workspace Manager will call the disk "unreadable" in a GUI session:
 #   click Ignore, never Initialize.

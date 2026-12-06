@@ -331,15 +331,15 @@ tested on real hardware. **Intended for QEMU images only.**
     exists: it returns the bare Mac epoch offset, which converts to Unix
     time 0. This was not pinned down within the time box, so there is no
     patch.
-- **`halt` does not end QEMU.**
-  - `halt_cpu` and `system_power_down` call `cuda_restart(1)`. Despite the
-    name, it sends PMU commands (0x7E "shutdown" with its 4-byte signature;
-    0xD0 reset) and only when a PMU driver object exists.
-  - g3beige has a Cuda, not a PMU, so nothing is sent and the CPU spins.
-    Cuda's own power-down command (0x0A, which QEMU implements) is never
-    issued.
-  - A fix needs new code that talks to the Cuda driver, not a word patch.
-    Not done. `reboot` works.
+- **`halt`**: no patch needed. `cuda_restart(1)` sends its PMU-style
+  0x7E to the power-controller object, which on g3beige is the AppleCuda
+  instance; AppleCuda's `-sendMiscCommand:::::::` maps 0x7E to Cuda
+  POWERDOWN (0x0A) and 0xD0 to RESET_SYSTEM (0x11). QEMU's trace shows
+  POWERDOWN arriving, and QEMU exits 23–27 s after `halt`. (Earlier
+  versions of this file said nothing was sent; that was wrong.)
+- **`reboot`**: not a kernel problem but a QEMU/OpenBIOS one (QEMU's CPU
+  reset keeps the BATs; OpenBIOS never sets them). Fixed by the QEMUPower
+  driver, which clears the BATs in real mode before sending the reset.
 
 ## Not verified
 - Real hardware, for either patch.

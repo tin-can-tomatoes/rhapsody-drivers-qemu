@@ -1,0 +1,3 @@
+INCLUDED_ARCHS = ppc
+# compat/ supplies headers missing from the 1.0 developer tools.
+OTHER_CFLAGS = -Icompat

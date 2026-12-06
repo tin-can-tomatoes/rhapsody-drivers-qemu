@@ -1,6 +1,6 @@
 # rhapsody-drivers-qemu
 
-Three loadable drivers that make Rhapsody 5.6 (Mac OS X Server 1.2v3,
+Four loadable drivers that make Rhapsody 5.6 (Mac OS X Server 1.2v3,
 PowerPC) work better under QEMU, and measurements of how well the system
 runs there with QEMU's emulated devices as they are.
 
@@ -9,7 +9,7 @@ the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
 (kernel-190.1). It has two parts:
 
 - **Phase 1:** what works with the emulated devices as they are, measured.
-- **Phase 2:** three new loadable DriverKit drivers, built in the guest
+- **Phase 2:** four new loadable DriverKit drivers, built in the guest
   with Apple's tools and tested against the stock kernel:
   - **QEMUTablet**: absolute pointer through `virtio-tablet-pci`. The host
     and guest pointers stay in sync with no mouse grab.
@@ -17,6 +17,8 @@ the machine type `-M g3beige -cpu g3`, running the stock 1.2v3 kernel
     telnet and ftp work, at about 7–9 MB/s.
   - **QEMUIdle**: an idle guest no longer keeps a host core at 100 %
     (measured 100 % → 5–13 %).
+  - **QEMUPower**: `reboot` restarts the guest (before, the restarted
+    virtual CPU died in the firmware and QEMU had to be killed).
 
 Also here: `VIRTIO-NOTES.md`, an implementer's guide to virtio drivers on
 this OS (virtio-blk next), and `KERNEL-PATCHES.md` with
@@ -31,6 +33,7 @@ that make PCI interrupts work on g3beige and give correct guest time without
 | QEMUTablet 1.0 | `virtio-tablet-pci` | Works under QEMU 8.2 with pointer input injected through QMP (`input-send-event`), checked with screenshots: tracking, clicks, double-clicks, log out and resolution changes. **Not yet used in an interactive QEMU window** (GTK, SDL, Cocoa or VNC). |
 | QEMUVirtioNet 1.0 | `virtio-net-pci` (modern, `disable-legacy=on`) | Works under QEMU 8.2 with user-mode networking: BOOTP, ping, telnet, ftp at 7–9 MB/s. Tap/bridged networking and the transitional device ID untested. |
 | QEMUIdle 1.0 | none (CPU nap in the idle loop) | Works under QEMU 8.2: idle host CPU 100 % → 2–18 % depending on the situation. One inconclusive keyboard auto-repeat observation, see below. |
+| QEMUPower 1.0 | none (the Cuda's restart command) | Works under QEMU 8.2 on the stock and the patched kernel: guest `reboot` came back 15 times out of 15 (0 of 5 without it); `halt` ends QEMU with or without it. |
 | Kernel patches (`tools/rhap-qemu-kernel.py`) | `heathrow-levels`, `timebase-of` | Optional, for QEMU images only. Verified under QEMU 8.2 on copies of two images: stock DEC driver on `tulip`, stock USB keyboard and mouse, correct time without `-icount`, a 20-minute network soak; byte-identical after undo. See `KERNEL-PATCHES.md`. |
 
 For every emulated device, the driver behind it and the remaining gaps, see
@@ -39,8 +42,8 @@ For every emulated device, the driver behind it and the remaining gaps, see
 Everything here was tested only under QEMU 8.2 on a Linux host, with input
 injected through QMP. These are drivers for emulated devices; none of them
 does anything on a real Mac (QEMUIdle stays inactive unless the device tree
-shows QEMU's OpenBIOS). All three **poll** their devices instead of using
-interrupts, because PCI interrupts do not work for the stock kernel on
+shows QEMU's OpenBIOS; QEMUPower likewise). The three device drivers
+**poll** their devices instead of using interrupts, because PCI interrupts do not work for the stock kernel on
 QEMU's PowerPC Mac machines: on g3beige they cause an interrupt storm that
 hangs the guest, and on mac99 they are never delivered (`VIRTIO-NOTES.md`
 §5). The optional `heathrow-levels` kernel patch fixes this on g3beige; the
@@ -56,7 +59,7 @@ The drivers are built inside Rhapsody with Apple's Mac OS X Server 1.0
 developer tools, which most users will not have, so the built drivers are
 attached to this repository's releases rather than kept in the source tree.
 The release holds one tar per driver (`QEMUTablet-bundle.tar`,
-`QEMUVirtioNet-bundle.tar`, `QEMUIdle-bundle.tar`) and the guest installer
+`QEMUVirtioNet-bundle.tar`, `QEMUIdle-bundle.tar`, `QEMUPower-bundle.tar`) and the guest installer
 `install-qemu-drivers.sh`; it also carries copies of the host tools
 `rhap-add-drivers.py` and `rhap-qemu-kernel.py` and of the guest script
 `install-dec21143.sh`, which are in this source tree as well. See "Installing the drivers" below.
@@ -262,12 +265,15 @@ Findings:
   not, in every mode. The idle loop `_idle_thread_continue` busy-polls
   and its power hook `PMSetCpuState` is an empty stub. Fixed by
   **QEMUIdle**.
-- **Shutdown/restart**: `reboot` restarts cleanly into a new boot.
-  `halt` stops at `syncing disks... Killing all processes` with QEMU
-  still running at 100 % CPU, and nothing powers off. Close QEMU after
-  that message (or use QMP `quit`). Not fixed. Cause, from the
-  disassembly: the power-off path sends PMU commands and only when a PMU
-  driver exists; g3beige has a Cuda, so nothing is sent (KERNEL-PATCHES.md).
+- **Shutdown/restart**: `halt` ends the QEMU process, 23–27 s after the
+  command (the kernel's power-off path turns its PMU-style "shutdown"
+  into Cuda POWERDOWN, which QEMU implements). Once in 21 runs it
+  sat at `syncing disks... Killing all processes` for over a minute
+  before QEMU exited; not investigated. `reboot` and QMP `system_reset`
+  do **not** work on their own: QEMU resets the machine, but its CPU reset
+  keeps the BAT registers the kernel set, OpenBIOS never writes BATs, and
+  the firmware dies at once (the CPU loops at address 0x4). Fixed by
+  **QEMUPower**.
 - **Date/time**: `WARNING: preposterous time in Real Time Clock` at every
   boot, with `-rtc base=2000-06-01`, `2020-06-01` or the default alike.
   The kernel then takes the date from the root file system's last-write
@@ -292,7 +298,7 @@ Findings:
 
 ## Phase 2: drivers built
 
-All three are DriverKit kernel servers (`*.config` bundles in
+All four are DriverKit kernel servers (`*.config` bundles in
 `/private/Drivers/ppc`). They are built in the guest with the Mac OS X
 Server 1.0 developer tools (`cd X.drvproj && gnumake`) and loaded with
 `driverLoader D=X`. Each logs through IOLog with a fixed prefix, declines
@@ -305,6 +311,7 @@ machines with the stock kernel (see `VIRTIO-NOTES.md` §5).
 | QEMUTablet | `drivers/QEMUTablet.drvproj` | `QEMUTablet-bundle.tar` |
 | QEMUVirtioNet | `drivers/QEMUVirtioNet.drvproj` | `QEMUVirtioNet-bundle.tar` |
 | QEMUIdle | `drivers/QEMUIdle.drvproj` | `QEMUIdle-bundle.tar` |
+| QEMUPower | `drivers/QEMUPower.drvproj` | `QEMUPower-bundle.tar` |
 | shared virtio 1.0 transport | `drivers/common/virtio_pci.[ch]` (a copy is in each project that uses it) | |
 
 **The copies of `virtio_pci.[ch]`**: QEMUTablet and QEMUVirtioNet each
@@ -333,8 +340,8 @@ host, `/dev/sdX`). The drivers are then loaded from the image's very first
 boot, including the first boot of a fresh installation into the Setup
 Assistant. It needs Python 3 (standard library only) and no guest.
 
-    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar
-    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar --write
+    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar QEMUPower-bundle.tar
+    tools/rhap-add-drivers.py rhapsody.img QEMUTablet-bundle.tar QEMUIdle-bundle.tar QEMUVirtioNet-bundle.tar QEMUPower-bundle.tar --write
     tools/rhap-add-drivers.py rhapsody.img --list
     tools/rhap-add-drivers.py rhapsody.img --remove QEMUIdle --write
     tools/rhap-add-drivers.py rhapsody.img --undo rhapsody.img.rhap-add-drivers-DATE.undo
@@ -422,7 +429,7 @@ Linux.
 
 #### Inside the guest
 Without a network yet (the usual case):
-1. On the host, put the release's three `*-bundle.tar` files (and
+1. On the host, put the release's `*-bundle.tar` files (and
    optionally its `install-qemu-drivers.sh`) in one directory and run
    `scripts/make-driver-disk.sh qemu-drivers.img DIR`
 2. Boot single-user with that disk as the second IDE disk:
@@ -439,9 +446,15 @@ Without a network yet (the usual case):
 If a GUI session shows the driver disk as "unreadable", click Ignore,
 never Initialize.
 
+This first `reboot` does not come back under QEMU: QEMUPower is installed
+by these steps but loads only at the next boot, and without it the
+restarted machine stops in the firmware while QEMU keeps running (see
+"Shutdown/restart" above). Once the disks have been synced, quit QEMU and
+start it again; with QEMUPower loaded, later restarts come back.
+
 `install-qemu-drivers.sh` unpacks the bundles into `/private/Drivers/ppc`
 (root/wheel, read-only, as `driverLoader` requires). It adds `driverLoader
-D=QEMUTablet`, `D=QEMUIdle` and `D=QEMUVirtioNet` after the SCSIServer line
+D=QEMUTablet`, `D=QEMUIdle`, `D=QEMUVirtioNet` and `D=QEMUPower` after the SCSIServer line
 of `/etc/startup/0700_Devices`. Run with names to install only some of
 them. With a network, copy the tars and the script over with ftp
 instead and run the script as root in the directory that holds them.
@@ -595,6 +608,42 @@ server … press 'c'". Press `c`.
     real keyboard because none was available here. If keys repeat,
     remove the `D=QEMUIdle` line from `0700_Devices`.
 
+### QEMUPower: restart
+- **What was wrong.** The kernel's restart path ends in
+  `cuda_restart(0)`, which asks AppleCuda for its PMU-style restart; AppleCuda
+  sends the Cuda command RESET_SYSTEM (0x11) and QEMU resets the machine.
+  QEMU 8.2's PowerPC CPU reset leaves the BAT registers as the guest set
+  them, and OpenBIOS never writes BATs. With the kernel's BATs still active
+  the firmware dies a few instructions after the reset (the CPU loops at
+  0x4, before the display is initialised). The same happens with QMP
+  `system_reset` once the kernel has started, on both rigs and with or
+  without `-icount`; a reset while the firmware is still running works.
+- **What the driver does.** Through the Objective-C runtime it replaces
+  AppleCuda's `-sendMiscCommand:::::::` (the original is kept and called
+  for everything else). For the restart command it switches interrupts
+  off, enters real mode in a small routine copied into a wired page,
+  clears all eight BAT registers, sends RESET_SYSTEM to the Cuda by polling
+  its VIA, and waits for QEMU to reset. Power-off is left to the kernel's
+  own path, which already works (`"Power Off" = "Direct"` sends POWERDOWN
+  the same way).
+- **Safety.** It engages only under OpenBIOS (or a `QEMU,…` device-tree
+  node), on kernel-190.1 (eight Cuda-code words checked), when AppleCuda
+  is the kernel's power controller and the VIA's direction register reads
+  as the Cuda's. It logs the Cuda clock against the kernel clock once at
+  load.
+- **Measured**: with QEMUIdle, QEMUTablet and the network driver loaded,
+  guest `reboot` came back 15 times out of 15 (rig A 10, rig B 5; 13 with
+  the released build), 70–81 s from the command to a shell; `halt` ended
+  QEMU 14 times out of 14 after 22.9–27.5 s. Without the driver (guest
+  `reboot` or QMP `system_reset` after the kernel started), or with the
+  diagnostic `"Clear BATs" = "No"`, the CPU was left at 0x4 every time
+  (5 of 5).
+- **Table keys**: `"Restart"` (`Yes`), `"Power Off"` (`Kernel`/`Direct`),
+  `"Require OpenBIOS"`, `"Probe Only"`, `"Debug Level"`; `"Clear BATs"`
+  exists only to show why it is needed.
+- **Not verified**: the Workspace / login-window Restart and Shut Down
+  buttons; real hardware.
+
 ## Not done, and what next
 - **virtio-blk**: not built. Disk throughput did not show up as a
   bottleneck in any measurement here, and a loadable driver cannot hold
@@ -610,8 +659,9 @@ server … press 'c'". Press `c`.
   wheel clicks into arrow or page keys through `-keyboardEvent:...`,
   which needs keymap-correct char codes. It was not attempted; scrolling
   was out of scope for this work.
-- **Real-time clock** at boot, and **`halt` power-off**: causes described
-  above and in KERNEL-PATCHES.md; neither is patched.
+- **Real-time clock** at boot: cause described above and in
+  KERNEL-PATCHES.md; not patched. **`halt`**: works; the rare long wait in
+  `proc_shutdown` was not investigated.
 - **ES1370 / virtio-sound** audio driver: not started.
 - **Unverified**:
   - the interactive GTK/SDL/VNC pointer behaviour (only QMP was
